@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""caur template 1.1.0 automation. Only this file and templates are generated.
+"""caur template 2.0.0 automation. Only this file and templates are generated.
 
 Untrusted package shell code runs exclusively in disposable Arch containers.
 Signing never invokes PKGBUILD code. Secrets are never passed to containers.
 """
 import argparse
 import contextlib
+from collections import deque
 import datetime
 import functools
 import fnmatch
@@ -15,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import shlex
 import shutil
 import stat
@@ -43,15 +45,104 @@ def fail(message):
     raise RuntimeError(message)
 
 
+def safe_diagnostic(message):
+    for name, value in os.environ.items():
+        if value and any(part in name.upper() for part in
+                         ("TOKEN", "PASSWORD", "PASSPHRASE", "SECRET", "PRIVATE_KEY")):
+            message = message.replace(value, "[REDACTED]")
+    for pattern in (r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)",
+                    r"""(?i)(?:authorization|password|passphrase|token|secret)["']?\s*[:=].*""",
+                    r"https?://[^/\s@]+@"):
+        message = re.sub(pattern, "[REDACTED]", message)
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in message)
+
+
+def progress(message):
+    # stdout remains reserved for inspect/archive-discover JSON responses.
+    if os.environ.get("CAUR_PROGRESS") == "1":
+        print(f"  {safe_diagnostic(message)}", file=sys.stderr, flush=True)
+
+
+def streamed_run(args, *, cwd=None, env=None, input=None):
+    """Stream only explicitly allowed, non-secret Docker operations.
+
+    Drain both pipes concurrently, preserve stdout for metadata callers, bound
+    diagnostic buffers, and retain the existing 30-minute timeout.
+    """
+    stdout, stderr = bytearray(), bytearray()
+    buffers = {}
+    discarded = set()
+    with subprocess.Popen([str(a) for a in args], cwd=cwd, env=env,
+                          stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        try:
+            if input is not None:
+                process.stdin.write(input.encode())
+                process.stdin.close()
+            deadline = time.monotonic() + 1800
+            with selectors.DefaultSelector() as selector:
+                for pipe in (process.stdout, process.stderr):
+                    selector.register(pipe, selectors.EVENT_READ)
+                    buffers[pipe] = bytearray()
+                while selector.get_map():
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(args, 1800)
+                    for key, _ in selector.select(timeout=0.1):
+                        pipe = key.fileobj
+                        data = os.read(pipe.fileno(), 4096)
+                        if not data:
+                            selector.unregister(pipe)
+                            if buffers[pipe] and pipe not in discarded:
+                                progress(buffers[pipe].decode("utf-8", errors="replace"))
+                            continue
+                        if pipe is process.stdout:
+                            stdout.extend(data)
+                        else:
+                            stderr.extend(data)
+                            del stderr[:-6000]
+                        # CR-delimited download progress is also a display line.
+                        for byte in data:
+                            if byte in (10, 13):
+                                if buffers[pipe] and pipe not in discarded:
+                                    progress(buffers[pipe].decode("utf-8", errors="replace"))
+                                buffers[pipe].clear()
+                                discarded.discard(pipe)
+                            elif pipe not in discarded:
+                                buffers[pipe].append(byte)
+                                if len(buffers[pipe]) > 8192:
+                                    # Never display fragments of oversized lines;
+                                    # a credential could straddle the boundary.
+                                    buffers[pipe].clear()
+                                    discarded.add(pipe)
+            return subprocess.CompletedProcess(args, process.wait(timeout=max(
+                0.001, deadline - time.monotonic())),
+                stdout.decode("utf-8", errors="replace"),
+                stderr.decode("utf-8", errors="replace"))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
 def run(args, *, cwd=None, env=None, input=None, secret=False):
     try:
-        result = subprocess.run([str(a) for a in args], cwd=cwd, env=env, input=input,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                timeout=1800)
+        if (not secret and input is None and str(args[0]) == "docker"
+                and os.environ.get("CAUR_PROGRESS") == "1"
+                and os.environ.get("CAUR_VERBOSE") == "1"):
+            result = streamed_run(args, cwd=cwd, env=env, input=input)
+        else:
+            result = subprocess.run([str(a) for a in args], cwd=cwd, env=env, input=input,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    timeout=1800)
     except subprocess.TimeoutExpired:
         fail(f"{args[0]} operation timed out; inspect the isolated build logs and retry")
     if result.returncode:
-        detail = "credential diagnostics suppressed" if secret else result.stderr[-6000:]
+        detail = ("credential diagnostics suppressed" if secret else
+                  "rerun the caur command with --verbose for sanitized diagnostics"
+                  if os.environ.get("CAUR_PROGRESS") == "1" and os.environ.get("CAUR_VERBOSE") != "1"
+                  else "see sanitized verbose output above"
+                  if str(args[0]) == "docker" and os.environ.get("CAUR_PROGRESS") == "1"
+                  else safe_diagnostic(result.stderr)[-6000:])
         fail(f"{args[0]} operation failed: {detail}")
     return result.stdout
 
@@ -189,8 +280,10 @@ def srcinfo(text):
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", rel):
         fail("pkgrel must be numeric")
     arches = fields.get("arch", [])
-    if not arches or any(a not in ("any", "x86_64") for a in arches):
-        fail("only any and x86_64 architectures are supported")
+    if any(not re.fullmatch(r"[a-z0-9][a-z0-9_]*", arch) for arch in arches):
+        fail("invalid architecture declaration")
+    if not any(arch in ("any", "x86_64") for arch in arches):
+        fail("package must support x86_64 or declare arch=any")
     if not fields.get("license") or any(not v for v in fields["license"]):
         fail("licenses are required")
     sources = [v for k, values in fields.items() if k == "source" or k.startswith("source_") for v in values]
@@ -201,7 +294,7 @@ def srcinfo(text):
         fail("VCS sources are unsupported")
     dependencies = []
     for key in ("depends", "makedepends", "checkdepends", "optdepends"):
-        for dep in fields.get(key, []):
+        for dep in fields.get(key, []) + fields.get(key + "_x86_64", []):
             if not re.fullmatch(r"[a-z0-9][a-z0-9@._+\-]*(?:[<>=]+[^\s]+)?(?:: .+)?", dep):
                 fail(f"invalid dependency declaration {dep!r}")
             if key != "optdepends":
@@ -243,7 +336,7 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
@@ -276,17 +369,22 @@ def load():
             continue
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
-        entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge",), (1, 2))
+        entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge", "build"), (1, 2, 3))
+        if entry["schema_version"] == 3 and metadata["template_version"] != "2.0.0":
+            fail("package schema 3 requires template 2.0.0; run caur upgrade")
+        if "build" in entry and entry["schema_version"] != 3:
+            fail("build settings require package schema 3 and template 2.0.0")
+        build_network(entry)
         name = entry["name"]
         if not isinstance(name, str) or not NAME.fullmatch(name) or name != directory.name or name in names:
             fail("invalid, duplicate, or mismatched package name")
         names.add(name)
         exact(entry["source"], ("repository", "imported_revision", "pkgbuild_path"), ("release_archive",))
         source = entry["source"]
-        if (entry["schema_version"] == 2) != ("release_archive" in source):
+        if entry["schema_version"] != 3 and (entry["schema_version"] == 2) != ("release_archive" in source):
             fail("package schema 2 requires release_archive; checkout imports use schema 1")
         if "release_archive" in source:
-            if metadata["template_version"] != "1.1.0":
+            if metadata["template_version"] not in ("1.1.0", "2.0.0"):
                 fail("release-archive packages require template 1.1.0; run caur upgrade")
             archive_policy(source["release_archive"])
         slug(source["repository"])
@@ -350,6 +448,7 @@ def arch(directory, *, network=True):
     """No HOME, Docker socket, token, signing key, or host checkout is mounted."""
     directory = Path(directory).resolve()
     identity = builder_identity_setup(os.getuid(), os.getgid())
+    progress("Starting an isolated Arch container (the image may need downloading)...")
     container = run(["docker", "run", "-d", "--rm", "--init", "--cap-drop=ALL",
                      "--cap-add=CHOWN", "--cap-add=SETUID", "--cap-add=SETGID",
                      "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER",
@@ -357,6 +456,7 @@ def arch(directory, *, network=True):
                      "--cpus=2", "--network=bridge" if network else "--network=none",
                      "-v", f"{directory}:/work:rw", IMAGE, "sleep", "infinity"]).strip()
     try:
+        progress("Installing/updating Arch build dependencies; first setup can take several minutes...")
         run(["docker", "exec", container, "bash", "-euc",
              "pacman -Syu --noconfirm --needed base-devel pacman-contrib python "
              "&& " + identity + " && printf '\\nOPTIONS+=(!debug)\\n' >> /etc/makepkg.conf"])
@@ -374,9 +474,11 @@ def exec_arch(container, script, *, user="builder"):
 def inspect(directory):
     with tempfile.TemporaryDirectory(prefix="caur-inspect-") as temp:
         scratch = Path(temp) / "definition"
+        progress("Copying definition files into isolated inspection staging...")
         copy_regular_tree(directory, scratch)
         with arch(scratch) as container:
             run(["docker", "network", "disconnect", "bridge", container])
+            progress("Generating .SRCINFO offline with makepkg and validating the recipe...")
             text = exec_arch(container, "makepkg --printsrcinfo")
             info = srcinfo(text)
             subset(regular(scratch / "PKGBUILD").read_text(), info)
@@ -420,6 +522,7 @@ def release_assets(source, release):
         fail("release has no valid immutable API id")
     result, page = [], 1
     while True:
+        progress(f"Querying release asset metadata (page {page})...")
         batch = gh_api(f"repos/{source}/releases/{identifier}/assets?per_page=100&page={page}")
         if not isinstance(batch, list):
             fail("malformed release assets response")
@@ -538,8 +641,10 @@ def discover_archives(source, destination, patterns, selected=None):
     slug(source)
     patterns = patterns or asset_patterns(source.split("/")[1])
     validate_asset_patterns(patterns)
+    progress("Using asset patterns: " + ", ".join(patterns))
     releases, page = [], 1
     while True:
+        progress(f"Querying stable GitHub Releases (page {page})...")
         batch = gh_api(f"repos/{source}/releases?per_page=100&page={page}")
         if not isinstance(batch, list):
             fail("malformed GitHub Releases response")
@@ -547,26 +652,33 @@ def discover_archives(source, destination, patterns, selected=None):
         if len(batch) < 100:
             break
         page += 1
+    progress("Comparing release versions with Arch vercmp and selecting the newest stable release...")
     candidate = eligible_release(releases, "^v?(?P<version>.+)$", "0")
     if candidate is None:
         fail("upstream has no eligible stable release")
     release_version, release = candidate
     tag = release["tag_name"]
+    progress(f"Selected stable release {tag}; looking for matching Arch assets...")
     assets = matching_assets(release_assets(source, release), patterns, selected)
+    progress(f"Found {len(assets)} matching Arch archive(s).")
     destination = Path(destination)
     destination.mkdir()
     definitions, errors, inspected = [], [], 0
     # Expansion uses no host extraction and no package shell code.
     for index, asset in enumerate(assets):
+        progress(f"Downloading archive {index + 1}/{len(assets)}: {asset['name']}...")
         data, digest = fetch_archive(source, tag, asset)
+        progress(f"Downloaded {len(data):,} bytes; SHA256 integrity checks passed.")
         scratch = destination / str(index)
         scratch.mkdir()
         (scratch / "asset.tar.gz").write_bytes(data)
         with arch(scratch) as container:
             run(["docker", "network", "disconnect", "bridge", container])
+            progress(f"Safely expanding {asset['name']} offline...")
             exec_arch(container, "python -c " + shlex.quote(ARCHIVE_UNPACK) + " asset.tar.gz expanded")
         expanded = scratch / "expanded"
         paths = sorted(expanded.rglob("PKGBUILD"))
+        progress(f"Searching expanded archive: found {sum(not p.is_dir() for p in paths)} PKGBUILD candidate(s).")
         if not any(not path.is_dir() for path in paths):
             errors.append(f'{asset["name"]}: no regular PKGBUILD found')
         for path in paths:
@@ -580,6 +692,7 @@ def discover_archives(source, destination, patterns, selected=None):
             if inspected > 64:
                 fail("more than 64 PKGBUILD candidates; narrow --asset-pattern or --asset")
             try:
+                progress(f"Inspecting {asset['name']}:{relative}...")
                 text = inspect(path.parent)
                 info = srcinfo(text)
                 if info["version"] != release_version:
@@ -588,10 +701,13 @@ def discover_archives(source, destination, patterns, selected=None):
                                     "srcinfo": text, "name": info["name"],
                                     "archive": {"tag": tag, "asset": asset["name"], "sha256": digest,
                                                 "asset_patterns": patterns}})
+                progress(f"Validated definition: {info['name']} {info['version']}.")
             except Exception as error:
+                progress(f"Skipping unsupported definition {asset['name']}:{relative}.")
                 errors.append(f'{asset["name"]}:{relative}: {error}')
     if not definitions:
         fail("no supported PKGBUILD found in matching archives; " + "; ".join(errors))
+    progress(f"Resolved {len(definitions)} supported definition(s); recording the release commit...")
     return {"definitions": definitions, "warnings": errors,
             "revision": gh_api(f"repos/{source}/commits/{urllib.parse.quote(tag, safe='')}")["sha"]}
 
@@ -645,7 +761,180 @@ def archive_info(path):
     return {"name": name, "version": ver, "architecture": architecture, "description": one("pkgdesc")}
 
 
+def build_network(entry):
+    """Normalize strict YAML booleans; unspecified stages have network access."""
+    stages = ("prepare", "build", "package")
+    settings = entry.get("build", {})
+    exact(settings, (), ("network",))
+    value = settings.get("network", True)
+    if type(value) is bool:
+        return dict.fromkeys(stages, value)
+    exact(value, (), stages)
+    for stage, enabled in value.items():
+        boolean(enabled, f"build.network.{stage}")
+    return {stage: value.get(stage, True) for stage in stages}
+
+
+# The supervisor reserves stdout/stdin for a stage/ack protocol. All makepkg
+# output goes to stderr. One makepkg invocation preserves shell state, check(),
+# fakeroot, integrity verification and ordinary packaging semantics.
+NETWORK_SUPERVISOR = r'''
+import os, socket, subprocess, sys, threading
+SOCKET = "/run/caur-network/socket/stages.sock"
+if len(sys.argv) == 2:
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(SOCKET)
+        client.sendall((sys.argv[1] + "\n").encode())
+        if client.makefile("rb").readline(16) != b"ok\n":
+            sys.exit("caur network transition failed")
+    sys.exit(0)
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind(SOCKET)
+    os.chmod(SOCKET, 0o600)
+    server.listen(1)
+    child = subprocess.Popen(
+        ["makepkg", "--config", "/run/caur-network/makepkg.conf",
+         "--cleanbuild", "--noconfirm"],
+        stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr)
+    def relay():
+        try:
+            while True:
+                connection, _ = server.accept()
+                with connection:
+                    stage = connection.makefile("rb").readline(32)
+                    if stage not in (b"prepare\n", b"build\n", b"package\n"):
+                        raise RuntimeError("invalid stage")
+                    sys.stdout.buffer.write(stage)
+                    sys.stdout.buffer.flush()
+                    if sys.stdin.buffer.readline(16) != b"ok\n":
+                        raise RuntimeError("network transition rejected")
+                    connection.sendall(b"ok\n")
+        except Exception:
+            child.kill()
+    threading.Thread(target=relay, daemon=True).start()
+    sys.exit(child.wait())
+'''
+
+NETWORK_CONFIG = r'''
+source /etc/makepkg.conf
+# Keep makepkg's own error traps, logging and working-directory behavior.
+declare -F run_function_safe >/dev/null || {
+    echo "caur: unsupported makepkg stage API" >&2
+    exit 1
+}
+eval "$(declare -f run_function_safe | sed '1s/run_function_safe/caur_run_function_safe/')"
+run_function_safe() {
+    case "$1" in
+        prepare) python /run/caur-network/supervisor.py prepare ;;
+        build|check) python /run/caur-network/supervisor.py build ;;
+        package|package_*) python /run/caur-network/supervisor.py package ;;
+    esac || return
+    caur_run_function_safe "$@"
+}
+'''
+
+
+def network_build(container, policy):
+    # Root-owned helpers live outside the writable package mount. The socket is
+    # builder-owned; no Docker socket or privileged network control is exposed.
+    exec_arch(container, "install -d -m 755 /run/caur-network && "
+              "printf %s " + shlex.quote(NETWORK_SUPERVISOR) +
+              " > /run/caur-network/supervisor.py && printf %s " +
+              shlex.quote(NETWORK_CONFIG) + " > /run/caur-network/makepkg.conf && "
+              "install -d -o builder -g $(id -g builder) -m 700 /run/caur-network/socket",
+              user="root")
+    # The parent directory is root-owned; only the socket subdirectory is writable.
+    args = ["docker", "exec", "-i", "--user", "builder", "--workdir", "/work",
+            container, "python", "/run/caur-network/supervisor.py"]
+    connected, stage = True, "prepare"
+    if not policy["prepare"]:
+        run(["docker", "network", "disconnect", "bridge", container])
+        connected = False
+    diagnostics, diagnostic_size, lines = deque(), 0, {}
+    verbose = os.environ.get("CAUR_VERBOSE") == "1"
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as process:
+        deadline = time.monotonic() + 1800
+        try:
+            with selectors.DefaultSelector() as selector:
+                for pipe in (process.stdout, process.stderr):
+                    selector.register(pipe, selectors.EVENT_READ)
+                    lines[pipe] = bytearray()
+                discarded = False
+                while selector.get_map():
+                    if time.monotonic() >= deadline:
+                        fail(f"{stage} stage timed out; inspect the isolated build logs")
+                    for key, _ in selector.select(timeout=0.1):
+                        pipe = key.fileobj
+                        data = os.read(pipe.fileno(), 4096)
+                        if not data:
+                            selector.unregister(pipe)
+                            if pipe is process.stdout and lines[pipe]:
+                                fail("incomplete build network stage protocol")
+                            if pipe is process.stderr and lines[pipe] and not discarded:
+                                line = safe_diagnostic(lines[pipe].decode(errors="replace"))
+                                diagnostics.append(line)
+                                diagnostic_size += len(line.encode()) + 1
+                                while diagnostic_size > 65536:
+                                    diagnostic_size -= len(diagnostics.popleft().encode()) + 1
+                                if verbose:
+                                    progress(line)
+                            continue
+                        for byte in data:
+                            if byte == 10 or (pipe is process.stderr and byte == 13):
+                                line = lines[pipe].decode(errors="replace")
+                                lines[pipe].clear()
+                                if pipe is process.stdout:
+                                    if line not in policy:
+                                        fail("invalid build network stage protocol")
+                                    stage = line
+                                    enabled = policy[stage]
+                                    progress(f"{stage} stage: network {'enabled' if enabled else 'disabled'}")
+                                    if enabled != connected:
+                                        run(["docker", "network", "connect" if enabled else "disconnect",
+                                             "bridge", container])
+                                        connected = enabled
+                                    process.stdin.write(b"ok\n")
+                                    process.stdin.flush()
+                                else:
+                                    if not discarded and line:
+                                        line = safe_diagnostic(line)
+                                        diagnostics.append(line)
+                                        diagnostic_size += len(line.encode()) + 1
+                                        while diagnostic_size > 65536:
+                                            diagnostic_size -= len(diagnostics.popleft().encode()) + 1
+                                        if verbose:
+                                            progress(line)
+                                    discarded = False
+                            elif pipe is process.stdout:
+                                lines[pipe].append(byte)
+                                if len(lines[pipe]) > 32:
+                                    fail("oversized build network stage protocol")
+                            elif not discarded:
+                                lines[pipe].append(byte)
+                                if len(lines[pipe]) > 8192:
+                                    lines[pipe].clear()
+                                    discarded = True
+            status = process.wait(timeout=max(0.001, deadline - time.monotonic()))
+            if status:
+                enabled = policy[stage]
+                hint = ("" if enabled else
+                        f" Networking was disabled; if downloads are intentional, set "
+                        f"build.network.{stage}: true in package schema 3. No automatic retry.")
+                # Sanitize individual bounded lines, never fragments of huge lines.
+                detail = "\n".join(diagnostics)[-6000:]
+                fail(f"{stage} stage failed (network {'enabled' if enabled else 'disabled'})."
+                     f"{hint}\n{detail}")
+        except subprocess.TimeoutExpired:
+            fail(f"{stage} stage timed out; inspect the isolated build logs")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
 def build(entry, output, *, update=False):
+    policy = build_network(entry)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="caur-build-") as temp:
         scratch = Path(temp) / "definition"
@@ -653,7 +942,9 @@ def build(entry, output, *, update=False):
         with arch(scratch) as container:
             if update:
                 exec_arch(container, "updpkgsums")
+            run(["docker", "network", "disconnect", "bridge", container])
             text = exec_arch(container, "makepkg --printsrcinfo")
+            run(["docker", "network", "connect", "bridge", container])
             info = srcinfo(text)
             subset(regular(scratch / "PKGBUILD").read_text(), info)
             if not update and text != regular(entry["_path"] / ".SRCINFO").read_text():
@@ -665,9 +956,9 @@ def build(entry, output, *, update=False):
                 exec_arch(container, "pacman -S --noconfirm --needed -- " +
                           " ".join(shlex.quote(dep) for dep in dependencies), user="root")
             exec_arch(container, "makepkg --verifysource --noconfirm")
-            run(["docker", "network", "disconnect", "bridge", container])
-            # Packaging cannot retrieve undeclared dependencies.
-            exec_arch(container, "makepkg --cleanbuild --noconfirm")
+            progress("Build network: " + ", ".join(
+                f"{stage}={'enabled' if enabled else 'disabled'}" for stage, enabled in policy.items()))
+            network_build(container, policy)
             artifacts = list(scratch.glob("*.pkg.tar.zst"))
             if len(artifacts) != 1:
                 fail("clean build must produce exactly one supported package")
@@ -1451,5 +1742,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        print(f"caur automation: {error}", file=sys.stderr)
+        print(f"caur automation: {safe_diagnostic(str(error))}", file=sys.stderr)
         sys.exit(1)
