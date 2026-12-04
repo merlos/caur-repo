@@ -12,7 +12,7 @@ Expected fingerprint: `7B3B5A9276002717DCCD9FE4C49B656B59821BCF`
 ```bash
 curl --fail --silent --show-error --location \
   --output /tmp/repository-signing-key.asc \
-  https://merlos.github.io/caur-repo/repository-signing-key.asc
+  https://www.merlos.org/caur-repo/repository-signing-key.asc
 gpg --show-keys --with-fingerprint /tmp/repository-signing-key.asc
 ```
 
@@ -35,7 +35,7 @@ Add to `/etc/pacman.conf`:
 ```ini
 [caur-repo]
 SigLevel = Required DatabaseRequired
-Server = https://merlos.github.io/caur-repo
+Server = https://www.merlos.org/caur-repo
 ```
 
 ```bash
