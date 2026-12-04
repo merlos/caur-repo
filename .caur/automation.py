@@ -1,0 +1,1164 @@
+#!/usr/bin/env python3
+"""caur template 1.0.0 automation. Only this file and templates are generated.
+
+Untrusted package shell code runs exclusively in disposable Arch containers.
+Signing never invokes PKGBUILD code. Secrets are never passed to containers.
+"""
+import argparse
+import contextlib
+import datetime
+import functools
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import yaml
+
+IMAGE = os.environ.get("CAUR_ARCH_IMAGE", "archlinux:base")
+WORK = Path(".caur-work")
+START = "<!-- caur:generated:start -->"
+END = "<!-- caur:generated:end -->"
+NAME = re.compile(r"^[a-z0-9][a-z0-9@._+\-]*$")
+REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+OWNER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+SHA = re.compile(r"^[a-f0-9]{40}$")
+FINGERPRINT = re.compile(r"^[A-F0-9]{40}$")
+
+
+def fail(message):
+    raise RuntimeError(message)
+
+
+def run(args, *, cwd=None, env=None, input=None, secret=False):
+    try:
+        result = subprocess.run([str(a) for a in args], cwd=cwd, env=env, input=input,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                timeout=1800)
+    except subprocess.TimeoutExpired:
+        fail(f"{args[0]} operation timed out; inspect the isolated build logs and retry")
+    if result.returncode:
+        detail = "credential diagnostics suppressed" if secret else result.stderr[-6000:]
+        fail(f"{args[0]} operation failed: {detail}")
+    return result.stdout
+
+
+def regular(path):
+    path = Path(path)
+    if not stat.S_ISREG(path.lstat().st_mode):
+        fail(f"{path} must be a regular file, not a symlink or special file")
+    return path
+
+
+def safe_filename(value):
+    if not isinstance(value, str) or not value or Path(value).name != value or value in (".", ".."):
+        fail(f"unsafe artifact filename: {value!r}")
+    if not re.fullmatch(r"[A-Za-z0-9@._+\-]+", value):
+        fail(f"unsupported artifact filename: {value!r}")
+    return value
+
+
+def read_json(path):
+    return json.loads(regular(path).read_text())
+
+
+def write_json(path, data):
+    Path(path).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+class UniqueLoader(yaml.SafeLoader):
+    pass
+
+
+def unique_mapping(loader, node, deep=False):
+    mapping = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            fail(f"duplicate YAML field {key!r}")
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, unique_mapping)
+
+
+def document(path, fields, optional=()):
+    value = yaml.load(regular(path).read_text(), Loader=UniqueLoader)
+    exact(value, fields, optional)
+    if type(value.get("schema_version")) is not int or value["schema_version"] != 1:
+        fail(f"{path}: unsupported independent schema_version; install a compatible caur")
+    return value
+
+
+def exact(value, fields, optional=()):
+    if not isinstance(value, dict) or set(fields) - value.keys() or value.keys() - set(fields) - set(optional):
+        fail(f"invalid schema: expected {fields}, optional {optional}")
+
+
+def boolean(value, field):
+    if type(value) is not bool:
+        fail(f"{field} must be a boolean")
+
+
+def version(value):
+    if not isinstance(value, str) or not value or re.search(r"[\s/:\-\x00-\x1f\x7f]", value):
+        fail(f"invalid Arch pkgver {value!r}; update manually")
+    return value
+
+
+def slug(value):
+    parts = value.split("/") if isinstance(value, str) else []
+    if len(parts) != 2 or not OWNER.fullmatch(parts[0]) or not REPO.fullmatch(parts[1]):
+        fail("source repository must be owner/repository on public GitHub")
+    return value
+
+
+def pattern(value):
+    if not isinstance(value, str) or not value.startswith("^") or not value.endswith("$"):
+        fail("version_pattern must be anchored")
+    result = re.compile(value)
+    if result.groups != 1 or result.groupindex != {"version": 1}:
+        fail("version_pattern needs exactly one named version capture, and no other captures")
+    return result
+
+
+def srcinfo(text):
+    fields = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if " = " not in line:
+            fail("malformed .SRCINFO")
+        key, value = line.split(" = ", 1)
+        fields.setdefault(key, []).append(value)
+    def one(key):
+        values = fields.get(key, [])
+        if len(values) != 1 or not values[0]:
+            fail(f".SRCINFO requires exactly one {key}")
+        return values[0]
+    name = one("pkgname")
+    if not NAME.fullmatch(name) or one("pkgbase") != name or "epoch" in fields:
+        fail("only one package, matching pkgbase, without epoch is supported")
+    ver = version(one("pkgver"))
+    rel = one("pkgrel")
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", rel):
+        fail("pkgrel must be numeric")
+    arches = fields.get("arch", [])
+    if not arches or any(a not in ("any", "x86_64") for a in arches):
+        fail("only any and x86_64 architectures are supported")
+    if not fields.get("license") or any(not v for v in fields["license"]):
+        fail("licenses are required")
+    sources = [v for k, values in fields.items() if k == "source" or k.startswith("source_") for v in values]
+    sums = [v for k, values in fields.items() if "sums" in k for v in values]
+    if not sources or not sums or "SKIP" in sums:
+        fail("declared sources and non-SKIP integrity checksums are required")
+    if any(re.search(r"(?:git|svn|hg|bzr)\+", s) for s in sources):
+        fail("VCS sources are unsupported")
+    dependencies = []
+    for key in ("depends", "makedepends", "checkdepends", "optdepends"):
+        for dep in fields.get(key, []):
+            if not re.fullmatch(r"[a-z0-9][a-z0-9@._+\-]*(?:[<>=]+[^\s]+)?(?:: .+)?", dep):
+                fail(f"invalid dependency declaration {dep!r}")
+            if key != "optdepends":
+                dependencies.append(dep)
+    return {"name": name, "version": ver, "pkgrel": rel, "full_version": f"{ver}-{rel}",
+            "description": one("pkgdesc"), "architectures": arches, "licenses": fields["license"],
+            "dependencies": sorted(set(dependencies)), "fields": fields}
+
+
+def literal(text, key):
+    if len(re.findall(rf"(?m)^\s*{key}\s*=", text)) != 1:
+        fail(f"PKGBUILD needs exactly one {key} assignment")
+    match = re.search(rf"""(?m)^\s*{key}\s*=\s*(?:'([^'\n]*)'|"([^"\n]*)"|([A-Za-z0-9@._+\-]+))\s*(?:#.*)?$""", text)
+    if not match:
+        fail(f"computed or ambiguous {key}; update manually")
+    value = next(v for v in match.groups() if v is not None)
+    if "$" in value or "`" in value:
+        fail(f"computed {key}; update manually")
+    return value
+
+
+def subset(text, info):
+    if literal(text, "pkgname") != info["name"] or literal(text, "pkgver") != info["version"]:
+        fail("PKGBUILD name/version differs from metadata")
+    if literal(text, "pkgrel") != info["pkgrel"]:
+        fail("PKGBUILD pkgrel differs from .SRCINFO")
+    if re.search(r"(?m)^\s*(?:epoch\s*=|(?:function\s+)?pkgver\s*(?:\(\s*\))?\s*\{)", text):
+        fail("epoch and dynamic pkgver() are unsupported")
+    arrays = re.findall(r"(?ms)^\s*source(?:_x86_64)?\s*=\s*\((.*?)\)", text)
+    if not arrays:
+        fail("standard source arrays are required")
+    for body in arrays:
+        if "$(" in body or "`" in body or not re.search(r"\$pkgver|\$\{pkgver\}", body):
+            fail("sources must deterministically derive URLs from pkgver")
+        for token in body.split():
+            if "://" in token and not re.search(r"\$pkgver|\$\{pkgver\}", token):
+                fail("each remote source must derive its version from pkgver; update manually")
+
+
+def load():
+    metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
+    if metadata["template_version"] != "1.0.0":
+        fail("unsupported template; run caur upgrade with a compatible CLI")
+    for key in ("created_by", "last_upgraded_by"):
+        if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
+            fail(f"{key} must be a semantic version")
+    config = document("repository.yaml", ("schema_version", "github", "repository", "updates", "retention", "signing"))
+    exact(config["github"], ("owner", "repository", "default_branch", "pages_url"))
+    gh = config["github"]
+    slug(f'{gh["owner"]}/{gh["repository"]}')
+    run(["git", "check-ref-format", "--branch", gh["default_branch"]])
+    if gh["pages_url"] != f'https://{gh["owner"].lower()}.github.io/{gh["repository"]}':
+        fail("Pages URL does not match owner/repository")
+    exact(config["repository"], ("database_name", "architecture"))
+    if not REPO.fullmatch(config["repository"]["database_name"]) or config["repository"]["architecture"] != "x86_64":
+        fail("invalid database name or architecture")
+    exact(config["updates"], ("schedule",))
+    cron = config["updates"]["schedule"]
+    if not isinstance(cron, str) or len(cron.split()) != 5 or not re.fullmatch(r"[0-9*/,\- ]+", cron):
+        fail("schedule must be a five-field numeric cron expression")
+    exact(config["retention"], ("versions_per_package", "warning_budget_bytes"))
+    for key, minimum in (("versions_per_package", 2), ("warning_budget_bytes", 1)):
+        if type(config["retention"][key]) is not int or config["retention"][key] < minimum:
+            fail(f"invalid retention.{key}")
+    exact(config["signing"], ("fingerprint", "public_key_file"))
+    if not FINGERPRINT.fullmatch(config["signing"]["fingerprint"]) or config["signing"]["public_key_file"] != "repository-signing-key.asc":
+        fail("invalid signing fingerprint or public key filename")
+    regular(config["signing"]["public_key_file"])
+    packages, names, sources = [], set(), set()
+    for directory in sorted(Path("packages").iterdir()):
+        if directory.name == ".gitkeep":
+            regular(directory)
+            continue
+        if directory.is_symlink() or not directory.is_dir():
+            fail(f"unexpected package path {directory}")
+        entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge",))
+        name = entry["name"]
+        if not isinstance(name, str) or not NAME.fullmatch(name) or name != directory.name or name in names:
+            fail("invalid, duplicate, or mismatched package name")
+        names.add(name)
+        exact(entry["source"], ("repository", "imported_revision", "pkgbuild_path"))
+        source = entry["source"]
+        slug(source["repository"])
+        if source["repository"].lower() in sources:
+            fail("duplicate source repository")
+        sources.add(source["repository"].lower())
+        if not SHA.fullmatch(source["imported_revision"]):
+            fail("onboarding revision must be an immutable full commit SHA")
+        relative = source["pkgbuild_path"]
+        if not isinstance(relative, str) or relative.startswith("/") or any(p in ("", ".", "..") for p in relative.split("/")) or Path(relative).name != "PKGBUILD":
+            fail("unsafe PKGBUILD provenance path")
+        exact(entry["updates"], ("source", "version_pattern", "include_prereleases"))
+        if entry["updates"]["source"] != "github-releases" or entry["updates"]["include_prereleases"] is not False:
+            fail("only stable GitHub Releases are supported")
+        pattern(entry["updates"]["version_pattern"])
+        boolean(entry["enabled"], "enabled")
+        boolean(entry.get("purge", False), "purge")
+        if entry.get("purge") and entry["enabled"]:
+            fail("purged packages cannot be enabled")
+        info = srcinfo(regular(directory / ".SRCINFO").read_text())
+        if info["name"] != name:
+            fail("package directory, .SRCINFO, and package.yaml must match")
+        subset(regular(directory / "PKGBUILD").read_text(), info)
+        entry["_info"] = info
+        entry["_path"] = directory
+        packages.append(entry)
+    return config, packages
+
+
+def copy_regular_tree(source, destination):
+    source, destination = Path(source), Path(destination)
+    destination.mkdir()
+    for path in source.rglob("*"):
+        relative = path.relative_to(source)
+        if any(p in (".git", "src", "pkg", "__pycache__") for p in relative.parts):
+            continue
+        if path.is_symlink():
+            fail(f"untrusted definition contains symlink: {path}")
+        target = destination / relative
+        if path.is_dir():
+            target.mkdir(exist_ok=True)
+        else:
+            regular(path)
+            shutil.copyfile(path, target)
+            target.chmod(path.stat().st_mode & 0o777)
+
+
+@contextlib.contextmanager
+def arch(directory, *, network=True):
+    """No HOME, Docker socket, token, signing key, or host checkout is mounted."""
+    directory = Path(directory).resolve()
+    container = run(["docker", "run", "-d", "--rm", "--init", "--cap-drop=ALL",
+                     "--cap-add=CHOWN", "--cap-add=SETUID", "--cap-add=SETGID",
+                     "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER",
+                     "--security-opt=no-new-privileges", "--pids-limit=512", "--memory=6g",
+                     "--cpus=2", "--network=bridge" if network else "--network=none",
+                     "-v", f"{directory}:/work:rw", IMAGE, "sleep", "infinity"]).strip()
+    try:
+        run(["docker", "exec", container, "bash", "-euc",
+             "pacman -Syu --noconfirm --needed base-devel pacman-contrib python "
+             "&& useradd -m builder && chown -R builder:builder /work "
+             "&& printf '\\nOPTIONS+=(!debug)\\n' >> /etc/makepkg.conf"])
+        yield container
+    finally:
+        # Cleanup errors must not replace the original failure.
+        subprocess.run(["docker", "rm", "-f", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def exec_arch(container, script, *, user="builder"):
+    return run(["docker", "exec", "--user", user, "--workdir", "/work", container,
+                "bash", "-euc", script])
+
+
+def inspect(directory):
+    with tempfile.TemporaryDirectory(prefix="caur-inspect-") as temp:
+        scratch = Path(temp) / "definition"
+        copy_regular_tree(directory, scratch)
+        with arch(scratch) as container:
+            run(["docker", "network", "disconnect", "bridge", container])
+            text = exec_arch(container, "makepkg --printsrcinfo")
+            info = srcinfo(text)
+            subset(regular(scratch / "PKGBUILD").read_text(), info)
+        return text
+
+
+def archive_info(path):
+    regular(path)
+    # Never extract an untrusted package archive on the host.
+    text = run(["bsdtar", "-xOf", str(path), ".PKGINFO"])
+    if len(text) > 1024 * 1024:
+        fail("oversized package metadata")
+    fields = {}
+    for line in text.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        if " = " not in line:
+            fail("malformed package archive metadata")
+        key, value = line.split(" = ", 1)
+        fields.setdefault(key, []).append(value)
+    def one(key):
+        values = fields.get(key, [])
+        if len(values) != 1:
+            fail(f"artifact needs exactly one {key}")
+        return values[0]
+    name, ver, architecture = one("pkgname"), one("pkgver"), one("arch")
+    if not NAME.fullmatch(name) or architecture not in ("any", "x86_64") or ":" in ver:
+        fail("unexpected artifact package metadata")
+    safe_filename(path.name)
+    expected = f"{name}-{ver}-{architecture}.pkg.tar.zst"
+    if path.name != expected:
+        fail(f"artifact filename mismatch: expected {expected}")
+    return {"name": name, "version": ver, "architecture": architecture, "description": one("pkgdesc")}
+
+
+def build(entry, output, *, update=False):
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="caur-build-") as temp:
+        scratch = Path(temp) / "definition"
+        copy_regular_tree(entry["_path"], scratch)
+        with arch(scratch) as container:
+            if update:
+                exec_arch(container, "updpkgsums")
+            text = exec_arch(container, "makepkg --printsrcinfo")
+            info = srcinfo(text)
+            subset(regular(scratch / "PKGBUILD").read_text(), info)
+            if not update and text != regular(entry["_path"] / ".SRCINFO").read_text():
+                fail(f'{entry["name"]}: .SRCINFO differs from isolated makepkg output; regenerate it')
+            if info["name"] != entry["name"]:
+                fail("unexpected output package")
+            dependencies = [dep for dep in info["dependencies"] if not dep.startswith(info["name"] + "=")]
+            if dependencies:
+                exec_arch(container, "pacman -S --noconfirm --needed -- " +
+                          " ".join(shlex.quote(dep) for dep in dependencies), user="root")
+            exec_arch(container, "makepkg --verifysource --noconfirm")
+            run(["docker", "network", "disconnect", "bridge", container])
+            # Packaging cannot retrieve undeclared dependencies.
+            exec_arch(container, "makepkg --cleanbuild --noconfirm")
+            artifacts = list(scratch.glob("*.pkg.tar.zst"))
+            if len(artifacts) != 1:
+                fail("clean build must produce exactly one supported package")
+            artifact = regular(artifacts[0])
+            metadata = archive_info(artifact)
+            if metadata["name"] != info["name"] or metadata["version"] != info["full_version"] or metadata["architecture"] not in info["architectures"]:
+                fail("built artifact metadata differs from validated .SRCINFO")
+            shutil.copyfile(artifact, output / artifact.name)
+            if update:
+                shutil.copyfile(regular(scratch / "PKGBUILD"), entry["_path"] / "PKGBUILD")
+                (entry["_path"] / ".SRCINFO").write_text(text)
+            return metadata
+
+
+def installation(config):
+    gh, db, signing = config["github"], config["repository"], config["signing"]
+    return f"""Only x86_64 is supported. Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
+
+Expected fingerprint: `{signing['fingerprint']}`
+
+```bash
+curl --fail --silent --show-error --location \\
+  --output /tmp/repository-signing-key.asc \\
+  {gh['pages_url']}/repository-signing-key.asc
+gpg --show-keys --with-fingerprint /tmp/repository-signing-key.asc
+```
+
+**STOP: manually compare the entire fingerprint with the independently obtained fingerprint. Do not continue if it differs.**
+
+```bash
+sudo pacman-key --add /tmp/repository-signing-key.asc
+sudo pacman-key --finger '{signing['fingerprint']}'
+```
+
+**Manually compare the full fingerprint again before locally trusting it.**
+
+```bash
+sudo pacman-key --lsign-key '{signing['fingerprint']}'
+rm /tmp/repository-signing-key.asc
+```
+
+Add to `/etc/pacman.conf`:
+
+```ini
+[{db['database_name']}]
+SigLevel = Required DatabaseRequired
+Server = {gh['pages_url']}
+```
+
+```bash
+sudo pacman -Syy
+sudo pacman -S <package-name>
+```
+
+After this setup, `yay` and `paru` use the same binary repository through pacman. Never disable signature verification.
+"""
+
+
+def markdown_html(text):
+    """Small, safe renderer for generated setup text; supports code and paragraphs."""
+    output, paragraph, code = [], [], None
+    def flush():
+        if paragraph:
+            escaped = html.escape(" ".join(paragraph))
+            escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+            escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
+            output.append(f"<p>{escaped}</p>")
+            paragraph.clear()
+    for line in text.splitlines():
+        if line.startswith("```"):
+            if code is None:
+                flush()
+                code = []
+            else:
+                output.append("<pre><code>" + html.escape("\n".join(code)) + "</code></pre>")
+                code = None
+        elif code is not None:
+            code.append(line)
+        elif not line.strip():
+            flush()
+        else:
+            paragraph.append(line)
+    flush()
+    return "\n".join(output)
+
+
+def readme_generated(config, packages):
+    catalog = "".join(f'- `{p["name"]}` — [source](https://github.com/{p["source"]["repository"]}) '
+                      '(reviewed definition; publication pending until a successful build)\n'
+                      for p in packages if p["enabled"])
+    catalog = catalog or "No enabled package definitions yet.\n"
+    template = regular("templates/README.md.tmpl").read_text()
+    return template.replace("{{setup}}", installation(config)).replace("{{catalog}}", catalog)
+
+
+def check_docs(config, packages):
+    text = regular("README.md").read_text()
+    if text.count(START) != 1 or text.count(END) != 1 or text.index(START) > text.index(END):
+        fail("README generated markers missing, ambiguous, or reversed")
+    generated = text.split(START, 1)[1].split(END, 1)[0]
+    if generated.strip() != readme_generated(config, packages).strip():
+        fail("README generated content is stale; regenerate with caur package maintenance")
+    for path in Path(".github/workflows").glob("*.yml"):
+        text = regular(path).read_text()
+        if "pull_request_target" in text:
+            fail("pull_request_target must never execute package code with secrets")
+        for action in re.findall(r"uses:\s*([^\s#]+)", text):
+            if not re.fullmatch(r"[^@]+@[a-f0-9]{40}", action):
+                fail(f"third-party action must use an immutable commit: {action}")
+    template = regular("templates/index.html.tmpl").read_text()
+    if "<script" in template.lower():
+        fail("catalog must work without JavaScript")
+
+
+def validate(do_build, only_missing=False):
+    config, packages = load()
+    check_docs(config, packages)
+    with keyring(config):
+        pass
+    output = WORK / "build"
+    output.mkdir(parents=True, exist_ok=True)
+    write_json(output / "build-state.json", {"schema_version": 1, "packages": [p["name"] for p in packages if p["enabled"]]})
+    previous = fetch_previous(config, WORK / "build-previous") if only_missing else None
+    for entry in packages:
+        # Disabled definitions remain reviewed but do not build or update.
+        if entry["enabled"]:
+            if do_build:
+                already_published = any(p["name"] == entry["name"] and p["version"] == entry["_info"]["full_version"]
+                                        for p in (previous or {}).get("packages", []))
+                if already_published:
+                    actual = inspect(entry["_path"])
+                    if actual != regular(entry["_path"] / ".SRCINFO").read_text():
+                        fail(f'{entry["name"]}: stale .SRCINFO')
+                    print(f'{entry["name"]}: current version is already verified and published; no rebuild')
+                else:
+                    build(entry, output)
+            else:
+                actual = inspect(entry["_path"])
+                if actual != regular(entry["_path"] / ".SRCINFO").read_text():
+                    fail(f'{entry["name"]}: stale .SRCINFO')
+    if do_build:
+        # Exercise repo-add and site assembly without exposing signing material.
+        with tempfile.TemporaryDirectory(prefix="caur-validate-db-") as temp:
+            directory = Path(temp)
+            for artifact in output.glob("*.pkg.tar.zst"):
+                shutil.copyfile(regular(artifact), directory / artifact.name)
+            database(config, directory)
+            render_site(config, packages, directory, [])
+    print("Validated schemas, documentation, metadata, and isolated builds." if do_build else
+          "Validated schemas, documentation, and isolated metadata.")
+
+
+def compare(left, right):
+    if shutil.which("vercmp"):
+        result = run(["vercmp", left, right])
+    else:
+        # Ubuntu CI has no Arch vercmp binary; execute the official tooling in isolation.
+        result = run(["docker", "run", "--rm", "--network=none", "--cap-drop=ALL",
+                      "--security-opt=no-new-privileges", IMAGE, "vercmp", left, right])
+    return int(result.strip())
+
+
+def eligible_release(releases, expression, maintained, published=()):
+    regex = pattern(expression)
+    candidates = {}
+    for release in releases:
+        if not isinstance(release, dict):
+            fail("malformed GitHub Releases response")
+        if release.get("draft") is True or release.get("prerelease") is True:
+            continue
+        if type(release.get("draft")) is not bool or type(release.get("prerelease")) is not bool:
+            fail("GitHub release missing eligibility fields")
+        tag = release.get("tag_name")
+        if not isinstance(tag, str):
+            fail("release has no tag_name")
+        match = regex.fullmatch(tag)
+        if not match:
+            fail(f"release tag {tag!r} does not match version policy; update manually")
+        candidate = version(match.group("version"))
+        if candidate in candidates and candidates[candidate]["tag_name"] != tag:
+            fail(f"conflicting releases normalize to {candidate}")
+        if not isinstance(release.get("published_at"), str) or not release.get("html_url"):
+            fail(f"release {tag!r} missing publication timestamp or URL")
+        candidates[candidate] = release
+    ordered = sorted(candidates, key=functools.cmp_to_key(compare))
+    for a, b in zip(ordered, ordered[1:]):
+        if compare(a, b) == 0:
+            fail(f"distinct release versions {a} and {b} compare equal")
+        if candidates[a]["published_at"] > candidates[b]["published_at"]:
+            fail(f"non-monotonic release data: {a} published after {b}; choose a manual update")
+    newest = ordered[-1] if ordered else None
+    known = [maintained] + list(published)
+    if newest is None or any(compare(newest, old) <= 0 for old in known):
+        return None
+    return newest, candidates[newest]
+
+
+def gh_api(endpoint, token=None):
+    env = None
+    if token:
+        env = dict(os.environ, GH_TOKEN=token)
+    return json.loads(run(["gh", "api", endpoint], env=env, secret=bool(token)))
+
+
+def github_identity(config):
+    gh = config["github"]
+    target = f'{gh["owner"]}/{gh["repository"]}'
+    run(["gh", "auth", "status"], secret=True)
+    remote = run(["git", "remote", "get-url", "origin"]).strip().removesuffix(".git")
+    if remote not in (f"https://github.com/{target}", f"git@github.com:{target}", f"ssh://git@github.com/{target}"):
+        fail("Git remote differs from authoritative repository.yaml")
+    value = gh_api(f"repos/{target}")
+    if value.get("private") is not False or value.get("full_name", "").lower() != target.lower() or value.get("default_branch") != gh["default_branch"]:
+        fail("GitHub repository identity, visibility, or default branch mismatch")
+    return target
+
+
+def download(url):
+    if not url.startswith("https://"):
+        fail("publication fetch must use HTTPS")
+    request = urllib.request.Request(url, headers={"User-Agent": "caur/1.0", "Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            if not response.url.startswith("https://"):
+                fail("publication fetch redirected to insecure transport")
+            return response.read()
+    except urllib.error.HTTPError:
+        raise
+    except (OSError, urllib.error.URLError) as error:
+        fail(f"HTTPS fetch failed for {url}: {error}; retry after resolving network access")
+
+
+def manifest(config, *, optional=False):
+    url = config["github"]["pages_url"] + "/manifest.json"
+    try:
+        value = json.loads(download(url))
+    except urllib.error.HTTPError as error:
+        if error.code == 404 and optional:
+            # A missing manifest is not proof of an empty repository: refuse if an index exists.
+            try:
+                download(config["github"]["pages_url"] + "/index.html")
+            except urllib.error.HTTPError as index_error:
+                if index_error.code == 404:
+                    return None
+                raise
+            fail("site exists but manifest is missing; recover the previous verified artifact")
+        fail(f"HTTPS manifest request failed: HTTP {error.code}; not an empty repository")
+    if not isinstance(value, dict) or value.get("schema_version") != 1:
+        fail("invalid published manifest schema")
+    if value.get("fingerprint") != config["signing"]["fingerprint"] or value.get("database_name") != config["repository"]["database_name"]:
+        fail("published manifest identity does not match configuration; explicit key rotation/recovery required")
+    if not isinstance(value.get("files"), dict) or not isinstance(value.get("packages"), list):
+        fail("published manifest missing files or packages")
+    for name, checksum in value["files"].items():
+        safe_filename(name)
+        db = re.escape(config["repository"]["database_name"])
+        allowed = (name in ("index.html", "packages.json", "repository-signing-key.asc") or
+                   re.fullmatch(rf"{db}\.(?:db|files)(?:\.tar\.gz)?(?:\.sig)?", name) or
+                   re.fullmatch(r"[a-z0-9][a-z0-9@._+\-]*\.pkg\.tar\.zst(?:\.sig)?", name))
+        if not allowed:
+            fail(f"previous publication includes unrelated file {name}; refuse to fetch it")
+        if not isinstance(checksum, str) or not re.fullmatch(r"[a-f0-9]{64}", checksum):
+            fail("invalid manifest checksum")
+    return value
+
+
+def updates():
+    config, packages = load()
+    github_identity(config)
+    selected = os.environ.get("CAUR_SELECTED_PACKAGE", "")
+    if selected and not any(p["name"] == selected and p["enabled"] for p in packages):
+        fail(f"unknown or disabled selected package {selected!r}")
+    output = WORK / "updates"
+    output.mkdir(parents=True, exist_ok=True)
+    previous = manifest(config, optional=True)
+    plans = []
+    errors = []
+    for entry in packages:
+        if not entry["enabled"] or (selected and selected != entry["name"]):
+            continue
+        source = entry["source"]["repository"]
+        try:
+            if gh_api(f"repos/{source}").get("private") is not False:
+                fail("upstream package-definition repository must remain public")
+            releases = []
+            page = 1
+            while True:
+                batch = gh_api(f"repos/{source}/releases?per_page=100&page={page}")
+                if not isinstance(batch, list):
+                    fail("malformed release API response")
+                releases.extend(batch)
+                if len(batch) < 100:
+                    break
+                page += 1
+            published = [p["version"].rsplit("-", 1)[0] for p in (previous or {}).get("packages", [])
+                         if p["name"] == entry["name"]]
+            candidate = eligible_release(releases, entry["updates"]["version_pattern"], entry["_info"]["version"], published)
+            if candidate is None:
+                print(f'{entry["name"]}: no eligible newer release')
+                continue
+            new, release = candidate
+            old = entry["_info"]["version"]
+            text = regular(entry["_path"] / "PKGBUILD").read_text()
+            text, count = re.subn(r"(?m)^(\s*pkgver\s*=\s*).*$", lambda m: m[1] + shlex.quote(new), text)
+            if count != 1:
+                fail("ambiguous pkgver assignment")
+            text, count = re.subn(r"(?m)^(\s*pkgrel\s*=\s*).*$", r"\g<1>1", text)
+            if count != 1:
+                fail("ambiguous pkgrel assignment")
+            (entry["_path"] / "PKGBUILD").write_text(text)
+            build(entry, WORK / "update-build", update=True)
+            destination = output / entry["name"]
+            destination.mkdir()
+            for name in ("PKGBUILD", ".SRCINFO"):
+                shutil.copyfile(regular(entry["_path"] / name), destination / name)
+            plans.append({"name": entry["name"], "old": old, "new": new,
+                          "release": release["html_url"], "source": source})
+            print(f'{entry["name"]}: prepared {old} → {new}; checksums, metadata and clean build passed')
+        except Exception as error:
+            errors.append(f'{entry["name"]}, source https://github.com/{source}, update stage: {error}')
+    write_json(output / "plans.json", plans)
+    if errors:
+        fail("Update preparation failed (not a no-op):\n" + "\n".join(errors))
+
+
+def open_prs():
+    config, packages = load()
+    target = github_identity(config)
+    token = os.environ.get("GH_TOKEN", "")
+    if not token.startswith("github_pat_"):
+        fail("missing repository-scoped fine-grained update PAT")
+    package_map = {entry["name"]: entry for entry in packages}
+    plans = read_json(WORK / "updates/plans.json")
+    if not isinstance(plans, list):
+        fail("invalid update plans")
+    run(["git", "config", "user.name", "caur update automation"])
+    run(["git", "config", "user.email", "caur@users.noreply.github.com"])
+    base = config["github"]["default_branch"]
+    for plan in plans:
+        exact(plan, ("name", "old", "new", "release", "source"))
+        name = plan["name"]
+        if name not in package_map or not package_map[name]["enabled"]:
+            fail("prepared update names an unknown or disabled package")
+        entry = package_map[name]
+        if entry["source"]["repository"] != plan["source"] or entry["_info"]["version"] != plan["old"]:
+            fail("prepared update source or maintained version mismatch")
+        new = version(plan["new"])
+        release_url = f'https://github.com/{plan["source"]}/releases/'
+        if not isinstance(plan["release"], str) or not plan["release"].startswith(release_url):
+            fail("invalid release URL")
+        digest = hashlib.sha256(new.encode()).hexdigest()[:16]
+        branch = f"caur/update/{name}/{digest}"
+        run(["git", "switch", "--detach", os.environ.get("GITHUB_SHA", "HEAD")])
+        run(["git", "switch", "-C", branch])
+        prepared = WORK / "updates" / name
+        # Never run code from the preparation artifact while the PAT is available.
+        info = srcinfo(regular(prepared / ".SRCINFO").read_text())
+        subset(regular(prepared / "PKGBUILD").read_text(), info)
+        if info["name"] != name or info["version"] != new or info["pkgrel"] != "1":
+            fail("prepared update metadata mismatch")
+        for filename in ("PKGBUILD", ".SRCINFO"):
+            shutil.copyfile(regular(prepared / filename), entry["_path"] / filename)
+        run(["git", "add", "--", str(entry["_path"] / "PKGBUILD"), str(entry["_path"] / ".SRCINFO")])
+        run(["git", "commit", "-m", f"Update {name} to {new}"])
+        # Askpass reads the inherited token; it never puts the token in an argv or remote URL.
+        with tempfile.TemporaryDirectory(prefix="caur-askpass-") as temp:
+            helper = Path(temp) / "askpass"
+            helper.write_text('#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" x-access-token;; *) printf "%s\\n" "$GH_TOKEN";; esac\n')
+            helper.chmod(0o700)
+            env = dict(os.environ, GIT_ASKPASS=str(helper), GIT_TERMINAL_PROMPT="0")
+            existing = gh_api(f"repos/{target}/git/ref/heads/{urllib.parse.quote(branch, safe='')}") if remote_branch_exists(target, branch) else None
+            lease = f'--force-with-lease=refs/heads/{branch}:{existing["object"]["sha"]}' if existing else f"--force-with-lease=refs/heads/{branch}:"
+            run(["git", "-c", "credential.helper=", "push", lease, f"https://github.com/{target}.git",
+                 f"HEAD:refs/heads/{branch}"], env=env, secret=True)
+        title = f"Update {name}: {plan['old']} → {new}"
+        body = f"Upstream release: {plan['release']}\n\nLiteral pkgver updated and pkgrel reset to 1. Source integrity checks refreshed; .SRCINFO regenerated; clean offline Arch x86_64 build and metadata validation passed. Publication occurs only after review and merge. No signing credentials were available to preparation."
+        existing = json.loads(run(["gh", "pr", "list", "--repo", target, "--head", branch, "--state", "open", "--json", "number"]))
+        if existing:
+            run(["gh", "pr", "edit", str(existing[0]["number"]), "--repo", target, "--title", title, "--body", body], secret=True)
+        else:
+            run(["gh", "pr", "create", "--repo", target, "--head", branch, "--base", base, "--title", title, "--body", body], secret=True)
+        print(f"Opened/refreshed {target} pull request for {name} {new}")
+
+
+def remote_branch_exists(target, branch):
+    # Only a 404 is an absent branch; API/rate-limit errors remain failures.
+    result = subprocess.run(["gh", "api", f"repos/{target}/git/ref/heads/{urllib.parse.quote(branch, safe='')}"],
+                            capture_output=True, text=True)
+    if result.returncode == 0:
+        return True
+    if "HTTP 404" in result.stderr:
+        return False
+    fail("could not inspect automation branch; verify token permissions and GitHub API availability")
+
+
+@contextlib.contextmanager
+def keyring(config, *, private=False):
+    with tempfile.TemporaryDirectory(prefix="caur-keyring-") as temp:
+        home = Path(temp)
+        home.chmod(0o700)
+        env = {k: v for k, v in os.environ.items() if k not in ("CAUR_SIGNING_KEY", "CAUR_SIGNING_PASSPHRASE", "GH_TOKEN", "GITHUB_TOKEN")}
+        env["GNUPGHOME"] = str(home)
+        run(["gpg", "--batch", "--import", str(regular(config["signing"]["public_key_file"]))], env=env)
+        fingerprint = config["signing"]["fingerprint"]
+        if private:
+            material = os.environ.get("CAUR_SIGNING_KEY", "")
+            if "BEGIN PGP PRIVATE KEY BLOCK" not in material:
+                fail("missing armored private signing key in protected publication environment")
+            run(["gpg", "--batch", "--import"], input=material, env=env, secret=True)
+        listing = run(["gpg", "--batch", "--with-colons", "--list-secret-keys" if private else "--list-keys"], env=env)
+        fingerprints = [line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:")]
+        if not fingerprints or fingerprints[0] != fingerprint:
+            fail("imported key does not match the committed full signing fingerprint")
+        primary_count = sum(line.startswith(("sec:", "pub:")) for line in listing.splitlines())
+        if primary_count != 1:
+            fail("signing material must contain exactly the expected primary key")
+        has_signing = False
+        for line in listing.splitlines():
+            if not line.startswith(("sec:", "ssb:", "pub:", "sub:")):
+                continue
+            fields = line.split(":")
+            expiry = int(fields[6] or "0")
+            if fields[1] in ("r", "e") or (expiry and expiry <= time.time()):
+                fail("signing key is revoked or expired; explicit rotation required")
+            if expiry and expiry <= time.time() + 90 * 86400:
+                print("::warning::Repository signing key expires within 90 days; plan rotation", file=sys.stderr)
+            if "s" in fields[11]:
+                has_signing = True
+        if not has_signing:
+            fail("key has no usable signing capability")
+        yield env
+
+
+def sign(path, config, env):
+    regular(path)
+    passphrase = os.environ.get("CAUR_SIGNING_PASSPHRASE", "")
+    if not passphrase:
+        fail("missing signing passphrase")
+    run(["gpg", "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+         "--local-user", config["signing"]["fingerprint"], "--output", str(path) + ".sig",
+         "--detach-sign", str(path)], input=passphrase, env=env, secret=True)
+    verify_signature(path, env)
+
+
+def verify_signature(path, env):
+    regular(path)
+    regular(str(path) + ".sig")
+    run(["gpg", "--batch", "--verify", str(path) + ".sig", str(path)], env=env)
+
+
+def checksum(path):
+    digest = hashlib.sha256()
+    with regular(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def fetch_previous(config, destination):
+    value = manifest(config, optional=True)
+    if value is None:
+        return None
+    destination.mkdir(parents=True, exist_ok=True)
+    for filename, expected in value["files"].items():
+        safe_filename(filename)
+        path = destination / filename
+        path.write_bytes(download(config["github"]["pages_url"] + "/" + urllib.parse.quote(filename)))
+        if checksum(path) != expected:
+            fail(f"previous published file checksum mismatch: {filename}")
+    write_json(destination / "manifest.json", value)
+    verify_directory(config, destination)
+    return value
+
+
+def database(config, directory):
+    db = config["repository"]["database_name"]
+    inspected = [(artifact, archive_info(artifact)) for artifact in directory.glob("*.pkg.tar.zst")]
+    # repo-add replaces an entry as it iterates; feed versions oldest to newest
+    # using Arch ordering, not filename sorting (1.10 must replace 1.9).
+    def order(left, right):
+        a, b = left[1], right[1]
+        if a["name"] != b["name"]:
+            return (a["name"] > b["name"]) - (a["name"] < b["name"])
+        return compare(a["version"], b["version"])
+    inspected.sort(key=functools.cmp_to_key(order))
+    artifacts = [artifact for artifact, _ in inspected]
+    # repo-add runs without any private key or passphrase mounted/inherited.
+    args = [f"{db}.db.tar.gz"] + [artifact.name for artifact in artifacts]
+    with arch(directory) as container:
+        if artifacts:
+            exec_arch(container, "repo-add " + " ".join(shlex.quote(a) for a in args))
+        else:
+            # Empty canonical pacman db archives.
+            exec_arch(container, f"mkdir empty && bsdtar -czf {shlex.quote(db + '.db.tar.gz')} -C empty . "
+                      f"&& bsdtar -czf {shlex.quote(db + '.files.tar.gz')} -C empty . && rmdir empty")
+    for kind in ("db", "files"):
+        canonical = directory / f"{db}.{kind}.tar.gz"
+        regular(canonical)
+        alias = directory / f"{db}.{kind}"
+        if alias.is_symlink() or alias.exists():
+            alias.unlink()
+        shutil.copyfile(canonical, alias)
+    for path in directory.glob("*.old*"):
+        if path.is_file() or path.is_symlink():
+            path.unlink()
+
+
+def retain(config, packages, records):
+    by_name = {}
+    purged = {entry["name"] for entry in packages if entry.get("purge")}
+    for record in records:
+        if record["name"] not in purged:
+            by_name.setdefault(record["name"], []).append(record)
+    result = []
+    count = config["retention"]["versions_per_package"]
+    for name, group in sorted(by_name.items()):
+        group.sort(key=functools.cmp_to_key(lambda a, b: compare(a["version"], b["version"])), reverse=True)
+        seen = set()
+        for item in group:
+            if item["version"] in seen:
+                fail(f"duplicate published package version {name} {item['version']}")
+            seen.add(item["version"])
+        result.extend(group[:count])
+    return result
+
+
+def render_site(config, packages, directory, records):
+    enabled = {entry["name"] for entry in packages if entry["enabled"]}
+    active = [record for record in records if record["name"] in enabled]
+    rows = []
+    for record in sorted(active, key=lambda p: (p["name"], p["version"])):
+        name = html.escape(record["name"])
+        filename = html.escape(safe_filename(record["artifact_filename"]), quote=True)
+        signature = html.escape(safe_filename(record["signature_filename"]), quote=True)
+        rows.append("<tr>" + f'<th scope="row">{name}</th>'
+                    f'<td>{html.escape(record["description"])}</td>'
+                    f'<td>{html.escape(record["version"])}</td>'
+                    f'<td>{html.escape(record["architecture"])}</td>'
+                    f'<td><a href="https://github.com/{html.escape(slug(record["source_repository"]))}">Source</a></td>'
+                    f'<td><a href="{filename}">{filename}</a><br><a href="{signature}">Signature</a></td>'
+                    f'<td><code>{html.escape(record["checksum"])}</code></td>'
+                    f'<td>{html.escape(record["publication_time"])}</td></tr>')
+    catalog = ('<div class="table"><table><caption>Verified published packages</caption><thead><tr>'
+               '<th scope="col">Name</th><th scope="col">Description</th><th scope="col">Version</th>'
+               '<th scope="col">Architecture</th><th scope="col">Source</th><th scope="col">Files</th>'
+               '<th scope="col">SHA-256</th><th scope="col">Published (UTC)</th>'
+               '</tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>") if rows else "<p>No enabled packages published yet.</p>"
+    template = regular("templates/index.html.tmpl").read_text()
+    substitutions = {"database": html.escape(config["repository"]["database_name"]),
+                     "pages_url": html.escape(config["github"]["pages_url"], quote=True),
+                     "fingerprint": config["signing"]["fingerprint"],
+                     "setup": markdown_html(installation(config)), "catalog": catalog}
+    for key, value in substitutions.items():
+        template = template.replace("{{" + key + "}}", value)
+    (directory / "index.html").write_text(template)
+    write_json(directory / "packages.json", active)
+
+
+def verify_directory(config, directory):
+    directory = Path(directory)
+    value = read_json(directory / "manifest.json")
+    if value.get("fingerprint") != config["signing"]["fingerprint"] or value.get("database_name") != config["repository"]["database_name"]:
+        fail("artifact identity mismatch")
+    expected_files = set(value["files"]) | {"manifest.json"}
+    if {path.name for path in directory.iterdir()} != expected_files:
+        fail("publication artifact contains missing or unrelated files")
+    for filename, expected in value["files"].items():
+        safe_filename(filename)
+        if checksum(directory / filename) != expected:
+            fail(f"artifact checksum mismatch: {filename}")
+    with keyring(config) as env:
+        for record in value["packages"]:
+            filename = safe_filename(record["artifact_filename"])
+            info = archive_info(directory / filename)
+            if info["name"] != record["name"] or info["version"] != record["version"] or info["architecture"] != record["architecture"]:
+                fail("manifest package differs from archive metadata")
+            if record["checksum"] != checksum(directory / filename) or record["signature_filename"] != filename + ".sig":
+                fail("manifest package checksum/signature mismatch")
+            slug(record["source_repository"])
+            verify_signature(directory / filename, env)
+        db = config["repository"]["database_name"]
+        for kind in ("db", "files"):
+            canonical, alias = directory / f"{db}.{kind}.tar.gz", directory / f"{db}.{kind}"
+            if checksum(canonical) != checksum(alias):
+                fail("canonical database and pacman alias differ")
+            verify_signature(canonical, env)
+            verify_signature(alias, env)
+    if (directory / "repository-signing-key.asc").read_bytes() != regular(config["signing"]["public_key_file"]).read_bytes():
+        fail("artifact public key differs from committed public key")
+
+
+def publish():
+    config, packages = load()
+    check_docs(config, packages)
+    public, previous = WORK / "public", WORK / "previous"
+    if public.exists() or previous.exists():
+        fail("publication staging already exists; use a fresh runner to avoid unrelated-file overwrite")
+    previous_manifest = fetch_previous(config, previous)
+    public.mkdir(parents=True)
+    package_map = {entry["name"]: entry for entry in packages}
+    records = []
+    if previous_manifest:
+        for record in previous_manifest["packages"]:
+            if record["name"] not in package_map:
+                fail(f'published package {record["name"]} has no managed definition; disable or purge explicitly')
+            if record["source_repository"] != package_map[record["name"]]["source"]["repository"]:
+                fail("previous package source differs from authoritative managed provenance")
+            records.append(record)
+    publication_time = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    # Inspect untrusted returned artifacts as regular files without sourcing package code.
+    build_files = sorted((WORK / "build").glob("*.pkg.tar.zst"))
+    for artifact in build_files:
+        metadata = archive_info(artifact)
+        entry = package_map.get(metadata["name"])
+        if not entry or not entry["enabled"]:
+            fail("build returned an unknown/disabled package")
+        info = entry["_info"]
+        if metadata["version"] != info["full_version"] or metadata["architecture"] not in info["architectures"]:
+            fail("build artifact differs from authoritative package version/architecture")
+        existing = next((r for r in records if r["name"] == metadata["name"] and r["version"] == metadata["version"]), None)
+        if existing:
+            # Rebuilding the same revision can differ in timestamps; preserve the verified published binary.
+            print(f'Retained existing {metadata["name"]} {metadata["version"]}; idempotent publication')
+            continue
+        record = dict(metadata, source_repository=entry["source"]["repository"],
+                      artifact_filename=artifact.name, signature_filename=artifact.name + ".sig",
+                      checksum=checksum(artifact), publication_time=publication_time)
+        records.append(record)
+    for entry in packages:
+        if entry["enabled"] and not any(r["name"] == entry["name"] and r["version"] == entry["_info"]["full_version"] for r in records):
+            fail(f'missing build artifact for enabled package {entry["name"]}')
+    kept = retain(config, packages, records)
+    with keyring(config, private=True) as env:
+        for record in kept:
+            filename = safe_filename(record["artifact_filename"])
+            old = previous / filename
+            source = old if old.exists() else WORK / "build" / filename
+            shutil.copyfile(regular(source), public / filename)
+            if old.exists():
+                shutil.copyfile(regular(str(old) + ".sig"), public / (filename + ".sig"))
+                verify_signature(public / filename, env)
+            else:
+                sign(public / filename, config, env)
+        database(config, public)
+        for kind in ("db", "files"):
+            for suffix in (kind, kind + ".tar.gz"):
+                sign(public / f'{config["repository"]["database_name"]}.{suffix}', config, env)
+    shutil.copyfile(regular(config["signing"]["public_key_file"]), public / "repository-signing-key.asc")
+    render_site(config, packages, public, kept)
+    files = {regular(path).name: checksum(path) for path in sorted(public.iterdir())}
+    write_json(public / "manifest.json", {
+        "schema_version": 1, "commit": os.environ.get("GITHUB_SHA", run(["git", "rev-parse", "HEAD"]).strip()),
+        "fingerprint": config["signing"]["fingerprint"], "database_name": config["repository"]["database_name"],
+        "publication_time": publication_time, "packages": kept, "files": files,
+    })
+    verify_directory(config, public)
+    total = sum(regular(path).stat().st_size for path in public.iterdir())
+    if total > config["retention"]["warning_budget_bytes"]:
+        print(f"::warning::Complete Pages artifact is {total} bytes, above warning budget; retaining current and previous versions.")
+    old_names = {r["artifact_filename"] for r in (previous_manifest or {}).get("packages", [])}
+    kept_names = {r["artifact_filename"] for r in kept}
+    summary = {"added": sorted(kept_names - old_names), "retained": sorted(kept_names & old_names),
+               "removed": sorted(old_names - kept_names),
+               "disabled": [p["name"] for p in packages if not p["enabled"] and not p.get("purge")],
+               "purged": [p["name"] for p in packages if p.get("purge")], "artifact_bytes": total}
+    print(json.dumps(summary, indent=2))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
+            stream.write("## Publication\n```json\n" + json.dumps(summary, indent=2) + "\n```\n")
+
+
+def consumer(config, directory):
+    """Test the documented trust model in a fresh Arch container, not the host keyring."""
+    directory = Path(directory).resolve()
+    verify_directory(config, directory)
+    with tempfile.TemporaryDirectory(prefix="caur-consumer-") as temp:
+        scratch = Path(temp) / "repo"
+        copy_regular_tree(directory, scratch)
+        with arch(scratch) as container:
+            fingerprint = config["signing"]["fingerprint"]
+            db = config["repository"]["database_name"]
+            # Serving over loopback tests pacman's HTTP transport; deployed HTTPS is byte-verified separately.
+            exec_arch(container, "python -m http.server 8765 --bind 127.0.0.1 >/tmp/caur-http.log 2>&1 &", user="root")
+            script = f"""pacman-key --init
+pacman-key --populate archlinux
+cp /work/repository-signing-key.asc /tmp/repository-signing-key.asc
+gpg --show-keys --with-colons /tmp/repository-signing-key.asc | grep -F {shlex.quote(fingerprint)}
+pacman-key --add /tmp/repository-signing-key.asc
+pacman-key --finger {shlex.quote(fingerprint)}
+pacman-key --lsign-key {shlex.quote(fingerprint)}
+rm /tmp/repository-signing-key.asc
+printf '\\n[{db}]\\nSigLevel = Required DatabaseRequired\\nServer = http://127.0.0.1:8765\\n' >> /etc/pacman.conf
+pacman -Syy --noconfirm
+"""
+            exec_arch(container, script, user="root")
+            # Query and install each currently enabled package, including archive signature enforcement.
+            catalog = read_json(directory / "packages.json")
+            names = sorted({p["name"] for p in catalog})
+            if names:
+                exec_arch(container, "pacman -S --noconfirm -- " + " ".join(shlex.quote(db + "/" + name) for name in names), user="root")
+            # Negative check: removing the required database signature must fail a fresh sync.
+            exec_arch(container, f"rm /work/{shlex.quote(db + '.db.sig')}", user="root")
+            exec_arch(container, f"rm -f /var/lib/pacman/sync/{shlex.quote(db)}*; "
+                      "if pacman -Syy --noconfirm; then echo 'unsigned database accepted' >&2; exit 1; fi", user="root")
+    print("Fresh Arch consumer key trust, package installation, and required database signatures verified.")
+
+
+def current(config, required=False):
+    target = github_identity(config)
+    head = gh_api(f'repos/{target}/commits/{urllib.parse.quote(config["github"]["default_branch"], safe="")}')["sha"]
+    sha = os.environ.get("GITHUB_SHA", run(["git", "rev-parse", "HEAD"]).strip())
+    value = head == sha
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+            stream.write(f"current={'true' if value else 'false'}\n")
+    if not value and required:
+        fail("stale publication: default branch has advanced; refuse to replace a newer deployment")
+    print("Current default-branch commit." if value else "Stale commit; publication skipped.")
+
+
+def verify_https(config):
+    with tempfile.TemporaryDirectory(prefix="caur-https-") as temp:
+        directory = Path(temp) / "published"
+        value = fetch_previous(config, directory)
+        if value is None:
+            fail("deployed repository is missing")
+        expected = os.environ.get("GITHUB_SHA")
+        if expected and value.get("commit") != expected:
+            fail("HTTPS repository does not correspond to the deployed commit; rollback required")
+        print("Deployed HTTPS repository checksums and signatures verified.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("inspect", "validate", "updates", "open-prs", "publish",
+                                            "consumer", "current", "verify-https", "verify-directory", "published-versions"))
+    parser.add_argument("path", nargs="?")
+    parser.add_argument("--build", action="store_true")
+    parser.add_argument("--require", action="store_true")
+    parser.add_argument("--missing-published", action="store_true", help="Build only versions absent from a verified HTTPS predecessor")
+    args = parser.parse_args()
+    if args.operation == "inspect":
+        if not args.path:
+            fail("inspect requires a package definition directory")
+        print(json.dumps({"srcinfo": inspect(Path(args.path))}))
+    elif args.operation == "validate":
+        validate(args.build, args.missing_published)
+    elif args.operation == "updates":
+        updates()
+    elif args.operation == "open-prs":
+        open_prs()
+    elif args.operation == "publish":
+        publish()
+    else:
+        config, _ = load()
+        if args.operation == "consumer":
+            consumer(config, args.path)
+        elif args.operation == "current":
+            current(config, args.require)
+        elif args.operation == "verify-https":
+            verify_https(config)
+        elif args.operation == "verify-directory":
+            verify_directory(config, Path(args.path))
+        elif args.operation == "published-versions":
+            value = manifest(config, optional=True)
+            print(json.dumps([p["version"] for p in (value or {}).get("packages", []) if p["name"] == args.path]))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as error:
+        print(f"caur automation: {error}", file=sys.stderr)
+        sys.exit(1)

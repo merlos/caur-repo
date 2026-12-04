@@ -1,0 +1,126 @@
+name: Publish
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: caur-pages-publication
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
+      - run: sudo apt-get update && sudo apt-get install --yes libarchive-tools
+      - name: Build without signing or deployment credentials
+        run: python3 .caur/automation.py validate --build --missing-published
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: caur-publication-build
+          path: .caur-work/build/
+          if-no-files-found: error
+  assemble:
+    needs: build
+    environment: publication
+    runs-on: ubuntu-24.04
+    outputs:
+      current: ${{ steps.current.outputs.current }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: caur-publication-build
+          path: .caur-work/build/
+      - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
+      - run: sudo apt-get update && sudo apt-get install --yes libarchive-tools
+      - name: Reject stale commits before signing
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .caur/automation.py current
+      - name: Restore, verify, sign, and assemble a complete publication
+        if: steps.current.outputs.current == 'true'
+        env:
+          CAUR_SIGNING_KEY: ${{ secrets.CAUR_SIGNING_KEY }}
+          CAUR_SIGNING_PASSPHRASE: ${{ secrets.CAUR_SIGNING_PASSPHRASE }}
+        run: python3 .caur/automation.py publish
+      - name: Fresh Arch consumer verification without credentials
+        if: steps.current.outputs.current == 'true'
+        run: python3 .caur/automation.py consumer .caur-work/public
+      - name: Retain rollback predecessor
+        if: steps.current.outputs.current == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: caur-predecessor
+          path: .caur-work/previous/
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Retain complete signed repository
+        if: steps.current.outputs.current == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: caur-published
+          path: .caur-work/public/
+          retention-days: 30
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
+        if: steps.current.outputs.current == 'true'
+        with:
+          path: .caur-work/public/
+  deploy:
+    needs: assemble
+    if: needs.assemble.outputs.current == 'true'
+    runs-on: ubuntu-24.04
+    environment:
+      name: publication
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
+      - run: sudo apt-get update && sudo apt-get install --yes libarchive-tools
+      - name: Recheck latest default-branch commit immediately before deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .caur/automation.py current --require
+      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        id: deployment
+      - name: Verify deployed HTTPS bytes and signatures
+        id: verify
+        continue-on-error: true
+        run: python3 .caur/automation.py verify-https
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        if: steps.verify.outcome == 'failure'
+        continue-on-error: true
+        with:
+          name: caur-predecessor
+          path: .caur-work/rollback/
+      - name: Verify rollback predecessor
+        if: steps.verify.outcome == 'failure'
+        run: python3 .caur/automation.py verify-directory .caur-work/rollback
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa
+        if: steps.verify.outcome == 'failure'
+        with:
+          path: .caur-work/rollback/
+      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        if: steps.verify.outcome == 'failure'
+      - name: Report post-deployment failure even if rollback succeeded
+        if: steps.verify.outcome == 'failure'
+        run: |
+          echo "::error::HTTPS verification failed. Rollback was attempted; inspect deployment logs. First deployments have no predecessor."
+          exit 1

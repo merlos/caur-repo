@@ -1,0 +1,60 @@
+# caur-repo
+
+<!-- caur:generated:start -->
+<!-- Authoritative inputs: repository.yaml, packages/*/package.yaml, .SRCINFO.
+Edit this template, not the generated README section. -->
+## Consumer setup
+
+Only x86_64 is supported. Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
+
+Expected fingerprint: `7B3B5A9276002717DCCD9FE4C49B656B59821BCF`
+
+```bash
+curl --fail --silent --show-error --location \
+  --output /tmp/repository-signing-key.asc \
+  https://merlos.github.io/caur-repo/repository-signing-key.asc
+gpg --show-keys --with-fingerprint /tmp/repository-signing-key.asc
+```
+
+**STOP: manually compare the entire fingerprint with the independently obtained fingerprint. Do not continue if it differs.**
+
+```bash
+sudo pacman-key --add /tmp/repository-signing-key.asc
+sudo pacman-key --finger '7B3B5A9276002717DCCD9FE4C49B656B59821BCF'
+```
+
+**Manually compare the full fingerprint again before locally trusting it.**
+
+```bash
+sudo pacman-key --lsign-key '7B3B5A9276002717DCCD9FE4C49B656B59821BCF'
+rm /tmp/repository-signing-key.asc
+```
+
+Add to `/etc/pacman.conf`:
+
+```ini
+[caur-repo]
+SigLevel = Required DatabaseRequired
+Server = https://merlos.github.io/caur-repo
+```
+
+```bash
+sudo pacman -Syy
+sudo pacman -S <package-name>
+```
+
+After this setup, `yay` and `paru` use the same binary repository through pacman. Never disable signature verification.
+
+
+## Maintained package definitions
+
+No enabled package definitions yet.
+
+
+The [published catalog](site/index.html) is generated from verified publication artifacts, not unbuilt definitions. Visit the configured Pages URL for current binaries.
+
+<!-- caur:generated:end -->
+
+## Maintainer notes
+
+See [maintainer documentation](docs/maintainers.md).

@@ -1,0 +1,140 @@
+# Maintaining this caur repository
+
+Authoritative settings: `repository.yaml`; format/provenance: `.caur.yaml`;
+definitions: `packages/*/{PKGBUILD,.SRCINFO,package.yaml}`. There is no global
+package registry. Edit README outside its marked generated section. Edit
+`templates/` to customize generated content. Never edit `.SRCINFO` independently.
+The version 1 template supports x86_64 only.
+
+## Credentials and initialization recovery
+
+Install `git gh gnupg docker python python-yaml pacman base-devel devtools`.
+Authenticate with `gh auth login`. Docker must be available to your account.
+The repository name defaults to `caur-repo`. A dedicated signing key is generated
+unless `--signing-key` selects an existing key; explicit `--generate-key` is optional.
+`caur init` requires a terminal and explicit confirmation; `--yes` / `-y` are
+unsupported, including before `init`. It prompts for the signing passphrase and fine-grained PAT
+with terminal echo disabled; new-key passphrases must be entered twice.
+Cancellation, EOF, or unavailable secure terminal input stops initialization.
+To supply secrets without hidden prompts during interactive setup, use `CAUR_SIGNING_PASSPHRASE` and
+`CAUR_UPDATE_TOKEN` environment variables, or their `_FD` variants (numeric
+inherited descriptors). Redirected stdin is not supported for initialization;
+supplied credentials never bypass plan or fingerprint confirmation.
+Never put secrets in shell command arguments or repository files. Disable shell
+tracing. `--signing-key` and `--expected-fingerprint` accept public fingerprints,
+not secrets. Key generation uses an explicitly confirmed identity, supplied with
+`--email` or prompted interactively;
+both the certification key and signing subkey expire in two years. GPG creates
+the revocation certificate outside this repository. Back up the private key,
+passphrase, and revocation certificate separately and securely.
+
+GitHub does not provide an API to create fine-grained PATs or introspect their
+complete configured permissions. After confirming the plan, `caur init` creates
+the empty remote, then displays a supported prefilled creation link and numbered
+steps. The PAT lets trusted automation push package-update branches and open
+reviewable pull requests; it is not a signing or deployment credential.
+The link prefills name, description, owner, suggested 45-day expiry, and Contents
+and Pull requests read/write. Select only this repository manually; organization
+approval may also be required. Expiry is recommended, not mandatory; the link
+does not prove the token's actual expiry.
+Confirm that scope when prompted, or set
+`CAUR_TOKEN_SCOPE_CONFIRMED=owner/repository` after reviewing it.
+Do not broaden the token to all repositories to work around this limitation.
+
+Initialization displays `[N/10]` stages and announces operations before running
+them. Colors respect `NO_COLOR` and are disabled for redirected output.
+Actions remain disabled during setup and are enabled only after the scaffold
+push and branch-protection verification. Enabling Actions does not replay the
+initial push; review settings before an authorized manual workflow run.
+
+Cancellation retains created resources and reports their state. From the
+original parent directory, use `caur init REPOSITORY --resume`. The private
+`.caur-init-REPOSITORY.json` sibling checkpoint contains only non-secret
+metadata. Supply credentials again; resume verifies immutable identities,
+retained keys, local files, and remote refs before proceeding. It never
+overwrites unrelated edits, creates another valid retained key, or force-pushes.
+An uncertain creation request requires explicit confirmation before adopting
+the verified empty repository. A stale `.caur-init-REPOSITORY.lock` after an
+uncatchable termination must be inspected; remove it only when no initializer
+is running. Inspect partial keyrings/files rather than replacing them blindly.
+If you generated a token but did not paste it, retain it securely or revoke it
+in GitHub; caur cannot revoke a token it never received.
+
+For older setups without a checkpoint, inspect `git status`, the public remote,
+and GitHub settings and recover manually. Set `CAUR_UPDATE_TOKEN` with
+`gh secret set CAUR_UPDATE_TOKEN --env update-automation`
+(reads stdin). Set `CAUR_SIGNING_KEY` (armored secret export) and
+`CAUR_SIGNING_PASSPHRASE` in the **publication** environment using
+`gh secret set NAME --env publication`. Secret values must be supplied via stdin,
+never `--body`. Enable Pages with GitHub Actions as its build source. Commit and
+push only the reviewed scaffold, then configure default-branch protection:
+require `validate`, no force pushes or deletion, and administrator enforcement.
+PR approvals are not required. Review your own diffs and validation results
+before merging, including bot-created updates.
+Check the publication environment restricts deployments to protected branches.
+Also restrict **update-automation** to protected branches and store the PAT only
+there, never as a repository-wide secret: same-repository PRs could otherwise
+alter a workflow to request it.
+Publication reviewers are optional. For a
+manual approval gate, add yourself under Settings → Environments → publication.
+Leave **Prevent self-review** disabled so you can approve your own runs.
+Organization policies and PAT approval may need an administrator.
+Do not report setup complete until all settings and credential access are verified.
+
+## Daily operations
+
+- `caur package add owner/project [--pkgbuild path/PKGBUILD]`: inspect and import
+  one strict single-package definition at a pinned onboarding commit.
+- Review the complete source, local diff, and container logs; commit and open a
+  pull request. Imported PKGBUILDs are now authoritative, not mirrored upstream.
+- `caur package remove NAME`: disable updates and the catalog entry while keeping
+  published binaries. `--purge --yes --confirm-purge NAME` explicitly requests all
+  its versions be removed from the next active repository; CI history is unchanged.
+- `caur refresh [NAME]`: dispatch update preparation. Stable GitHub Releases only,
+  Arch `vercmp` ordering, literal pkgver/pkgrel updates, checksums and metadata
+  regenerated in isolation, clean build before one PR per package.
+- `caur validate --build`: check schemas, matching metadata, clean builds and docs.
+- `caur upgrade`: version 1.0.0 is the first template; there are no historical
+  migrations or downgrades. Future versions must ship tested ordered migrations.
+
+Pull-request builds must never receive publication secrets or the update PAT.
+They run disposable containers with only a temporary package directory mounted,
+no host home or Docker socket. Source download and dependency installation are
+separate from offline packaging. Docker itself is a trusted dependency, not a
+complete defense against kernel/container escapes; use disposable GitHub runners.
+Package definitions can execute arbitrary shell code. Never run them on your host.
+
+## Publication and retention
+
+Only reviewed default-branch commits publish; manual runs must use that branch
+and obtain publication-environment authorization. The workflow serializes Pages
+publication and rejects commits no longer at the default-branch head. Signing
+runs separately from untrusted builds, verifies the committed full fingerprint,
+and uses an ephemeral keyring. The entire artifact is assembled and consumer-tested
+before atomic Pages deployment. Failed pre-deployment steps deploy nothing.
+
+Previous published files are fetched over HTTPS, checked against the manifest,
+and their package/database signatures verified before reuse. Only published
+artifacts enter the website, never source checkouts or keyrings. Keep two newest
+versions per package (or the configured count); exceeding the 1 GiB default budget
+warns without removing current versions or blocking deployment. Disabled package
+binaries remain indexed; purged package binaries are excluded from future artifacts.
+Post-deployment verification failure attempts to deploy the verified predecessor
+and still reports failure. Rollback depends on GitHub Pages availability; a first
+deployment has no predecessor. CI rollback artifacts expire after 30 days.
+
+## Key rotation (explicit manual operation)
+
+1. Generate a new dedicated protected key outside the repository; confirm its
+   full fingerprint and back up its private key and revocation certificate.
+2. Announce the new fingerprint through the established independent channel.
+   Publish the new public key alongside the old key for a documented transition.
+3. Keep the old key available and trusted until consumers have imported,
+   independently verified, and locally signed the new key.
+4. In a reviewed PR update `repository.yaml`, the public-key file, and generated
+   documentation. Coordinate protected-environment secrets with that merge.
+5. Rebuild/re-sign the repository with the new key; reverify from a fresh Arch
+   environment. Do not silently reuse artifacts signed only by the retired key.
+6. Publish consumer migration instructions and an explicit retirement date.
+   Existing version-1 restore verification rejects an old-key predecessor after
+   rotation; stage a fully verified new-key artifact before resuming automation.

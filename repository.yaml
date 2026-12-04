@@ -1,0 +1,17 @@
+schema_version: 1
+github:
+  owner: merlos
+  repository: caur-repo
+  default_branch: main
+  pages_url: https://merlos.github.io/caur-repo
+repository:
+  database_name: caur-repo
+  architecture: x86_64
+updates:
+  schedule: 17 4 * * *
+retention:
+  versions_per_package: 2
+  warning_budget_bytes: 1073741824
+signing:
+  fingerprint: 7B3B5A9276002717DCCD9FE4C49B656B59821BCF
+  public_key_file: repository-signing-key.asc

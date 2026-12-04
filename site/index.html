@@ -1,0 +1,74 @@
+<!doctype html>
+<!-- Generated from repository.yaml, this template, and verified publication artifacts.
+     Edit the template; do not edit generated index.html. No JavaScript required. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>caur-repo — signed Arch packages</title>
+  <style>
+    body { max-width: 72rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.6 system-ui; color: #17202a; background: #fff; }
+    a { color: #0645ad; } a:focus-visible { outline: 3px solid #964000; outline-offset: 3px; }
+    pre { background: #f1f3f5; padding: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+    table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #68737d; padding: .6rem; text-align: left; overflow-wrap: anywhere; }
+    .table { overflow-x: auto; } code { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+<header><h1>caur-repo</h1><p>A signed binary package repository for Arch Linux x86_64. Packages and repository databases require signatures.</p></header>
+<main>
+<section aria-labelledby="identity"><h2 id="identity">Repository identity</h2>
+<p>Server: <a href="https://merlos.github.io/caur-repo">https://merlos.github.io/caur-repo</a></p>
+<p>Public key: <a href="repository-signing-key.asc">repository-signing-key.asc</a></p>
+<p>Full fingerprint: <code>7B3B5A9276002717DCCD9FE4C49B656B59821BCF</code>. Verify through a separate maintainer-controlled channel.</p></section>
+<section aria-labelledby="install"><h2 id="install">Installation and key verification</h2><pre>Only x86_64 is supported. Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
+
+Expected fingerprint: `7B3B5A9276002717DCCD9FE4C49B656B59821BCF`
+
+```bash
+curl --fail --silent --show-error --location \
+  --output /tmp/repository-signing-key.asc \
+  https://merlos.github.io/caur-repo/repository-signing-key.asc
+gpg --show-keys --with-fingerprint /tmp/repository-signing-key.asc
+```
+
+**STOP: manually compare the entire fingerprint with the independently obtained fingerprint. Do not continue if it differs.**
+
+```bash
+sudo pacman-key --add /tmp/repository-signing-key.asc
+sudo pacman-key --finger &#39;7B3B5A9276002717DCCD9FE4C49B656B59821BCF&#39;
+```
+
+**Manually compare the full fingerprint again before locally trusting it.**
+
+```bash
+sudo pacman-key --lsign-key &#39;7B3B5A9276002717DCCD9FE4C49B656B59821BCF&#39;
+rm /tmp/repository-signing-key.asc
+```
+
+Add to `/etc/pacman.conf`:
+
+```ini
+[caur-repo]
+SigLevel = Required DatabaseRequired
+Server = https://merlos.github.io/caur-repo
+```
+
+```bash
+sudo pacman -Syy
+sudo pacman -S &lt;package-name&gt;
+```
+
+After this setup, `yay` and `paru` use the same binary repository through pacman. Never disable signature verification.
+</pre></section>
+<section aria-labelledby="packages"><h2 id="packages">Published packages</h2><p>No packages published yet. Package definitions are not the published catalog.</p><p><a href="packages.json">Machine-readable catalog</a></p></section>
+<section aria-labelledby="troubleshooting"><h2 id="troubleshooting">Troubleshooting</h2>
+<ul>
+<li>Unknown key: download the public key and independently compare its full fingerprint before importing and locally signing it.</li>
+<li>Invalid signature: stop installation, refresh the public key through a verified maintainer channel, and contact the maintainer. Never disable signature checks.</li>
+<li>Refresh failure: check the HTTPS server URL, network access, and Pages deployment status. Retry <code>sudo pacman -Syy</code> after resolving the error.</li>
+<li>Unsupported architecture: only x86_64 systems are supported; packages marked any are usable within that repository.</li>
+</ul></section>
+</main>
+</body>
+</html>

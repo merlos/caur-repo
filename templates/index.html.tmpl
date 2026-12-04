@@ -1,0 +1,35 @@
+<!doctype html>
+<!-- Generated from repository.yaml, this template, and verified publication artifacts.
+     Edit the template; do not edit generated index.html. No JavaScript required. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{database}} — signed Arch packages</title>
+  <style>
+    body { max-width: 72rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.6 system-ui; color: #17202a; background: #fff; }
+    a { color: #0645ad; } a:focus-visible { outline: 3px solid #964000; outline-offset: 3px; }
+    pre { background: #f1f3f5; padding: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+    table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #68737d; padding: .6rem; text-align: left; overflow-wrap: anywhere; }
+    .table { overflow-x: auto; } code { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+<header><h1>{{database}}</h1><p>A signed binary package repository for Arch Linux x86_64. Packages and repository databases require signatures.</p></header>
+<main>
+<section aria-labelledby="identity"><h2 id="identity">Repository identity</h2>
+<p>Server: <a href="{{pages_url}}">{{pages_url}}</a></p>
+<p>Public key: <a href="repository-signing-key.asc">repository-signing-key.asc</a></p>
+<p>Full fingerprint: <code>{{fingerprint}}</code>. Verify through a separate maintainer-controlled channel.</p></section>
+<section aria-labelledby="install"><h2 id="install">Installation and key verification</h2>{{setup}}</section>
+<section aria-labelledby="packages"><h2 id="packages">Published packages</h2>{{catalog}}<p><a href="packages.json">Machine-readable catalog</a></p></section>
+<section aria-labelledby="troubleshooting"><h2 id="troubleshooting">Troubleshooting</h2>
+<ul>
+<li>Unknown key: download the public key and independently compare its full fingerprint before importing and locally signing it.</li>
+<li>Invalid signature: stop installation, refresh the public key through a verified maintainer channel, and contact the maintainer. Never disable signature checks.</li>
+<li>Refresh failure: check the HTTPS server URL, network access, and Pages deployment status. Retry <code>sudo pacman -Syy</code> after resolving the error.</li>
+<li>Unsupported architecture: only x86_64 systems are supported; packages marked any are usable within that repository.</li>
+</ul></section>
+</main>
+</body>
+</html>
