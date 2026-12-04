@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""caur template 1.0.0 automation. Only this file and templates are generated.
+"""caur template 1.1.0 automation. Only this file and templates are generated.
 
 Untrusted package shell code runs exclusively in disposable Arch containers.
 Signing never invokes PKGBUILD code. Secrets are never passed to containers.
@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import datetime
 import functools
+import fnmatch
 import hashlib
 import html
 import json
@@ -95,10 +96,10 @@ def unique_mapping(loader, node, deep=False):
 UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, unique_mapping)
 
 
-def document(path, fields, optional=()):
+def document(path, fields, optional=(), versions=(1,)):
     value = yaml.load(regular(path).read_text(), Loader=UniqueLoader)
     exact(value, fields, optional)
-    if type(value.get("schema_version")) is not int or value["schema_version"] != 1:
+    if type(value.get("schema_version")) is not int or value["schema_version"] not in versions:
         fail(f"{path}: unsupported independent schema_version; install a compatible caur")
     return value
 
@@ -124,6 +125,36 @@ def slug(value):
     if len(parts) != 2 or not OWNER.fullmatch(parts[0]) or not REPO.fullmatch(parts[1]):
         fail("source repository must be owner/repository on public GitHub")
     return value
+
+
+def pages_location(value, *, api=False):
+    if not isinstance(value, str):
+        fail("Pages URL must be a string")
+    if value.startswith("https://"):
+        location = value[8:]
+    elif api and value.startswith("http://"):
+        location = value[7:]
+    else:
+        fail("Pages URL must use HTTPS")
+    if api:
+        location = location.rstrip("/")
+    match = re.fullmatch(r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)((?:/[A-Za-z0-9._~\-]+)*)", location)
+    if not match:
+        fail("Pages URL requires a DNS hostname and optional safe path, without credentials, ports, query, fragment, encoded paths or trailing slash")
+    host, path = match[1].lower(), match[2]
+    if (len(value) > 2048 or len(host) > 253 or
+            not any("a" <= c <= "z" for c in host.rsplit(".", 1)[-1]) or
+            any(p in (".", "..") for p in path.split("/"))):
+        fail("invalid Pages hostname or path")
+    return host + path
+
+
+def validate_pages_url(value, owner, repository):
+    location = pages_location(value)
+    host = location.split("/", 1)[0]
+    expected = f"{owner.lower()}.github.io/{repository}"
+    if (host == "github.io" or host.endswith(".github.io")) and location != expected:
+        fail(f"standard GitHub Pages URL must match https://{expected}; use the verified custom domain otherwise")
 
 
 def pattern(value):
@@ -212,7 +243,7 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] != "1.0.0":
+    if metadata["template_version"] not in ("1.0.0", "1.1.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
@@ -222,8 +253,7 @@ def load():
     gh = config["github"]
     slug(f'{gh["owner"]}/{gh["repository"]}')
     run(["git", "check-ref-format", "--branch", gh["default_branch"]])
-    if gh["pages_url"] != f'https://{gh["owner"].lower()}.github.io/{gh["repository"]}':
-        fail("Pages URL does not match owner/repository")
+    validate_pages_url(gh["pages_url"], gh["owner"], gh["repository"])
     exact(config["repository"], ("database_name", "architecture"))
     if not REPO.fullmatch(config["repository"]["database_name"]) or config["repository"]["architecture"] != "x86_64":
         fail("invalid database name or architecture")
@@ -246,13 +276,19 @@ def load():
             continue
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
-        entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge",))
+        entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge",), (1, 2))
         name = entry["name"]
         if not isinstance(name, str) or not NAME.fullmatch(name) or name != directory.name or name in names:
             fail("invalid, duplicate, or mismatched package name")
         names.add(name)
-        exact(entry["source"], ("repository", "imported_revision", "pkgbuild_path"))
+        exact(entry["source"], ("repository", "imported_revision", "pkgbuild_path"), ("release_archive",))
         source = entry["source"]
+        if (entry["schema_version"] == 2) != ("release_archive" in source):
+            fail("package schema 2 requires release_archive; checkout imports use schema 1")
+        if "release_archive" in source:
+            if metadata["template_version"] != "1.1.0":
+                fail("release-archive packages require template 1.1.0; run caur upgrade")
+            archive_policy(source["release_archive"])
         slug(source["repository"])
         if source["repository"].lower() in sources:
             fail("duplicate source repository")
@@ -260,7 +296,9 @@ def load():
         if not SHA.fullmatch(source["imported_revision"]):
             fail("onboarding revision must be an immutable full commit SHA")
         relative = source["pkgbuild_path"]
-        if not isinstance(relative, str) or relative.startswith("/") or any(p in ("", ".", "..") for p in relative.split("/")) or Path(relative).name != "PKGBUILD":
+        if (not isinstance(relative, str) or relative.startswith("/") or
+                re.search(r"[\\\x00-\x1f\x7f-\x9f]", relative) or
+                any(p in ("", ".", "..") for p in relative.split("/")) or Path(relative).name != "PKGBUILD"):
             fail("unsafe PKGBUILD provenance path")
         exact(entry["updates"], ("source", "version_pattern", "include_prereleases"))
         if entry["updates"]["source"] != "github-releases" or entry["updates"]["include_prereleases"] is not False:
@@ -285,7 +323,7 @@ def copy_regular_tree(source, destination):
     destination.mkdir()
     for path in source.rglob("*"):
         relative = path.relative_to(source)
-        if any(p in (".git", "src", "pkg", "__pycache__") for p in relative.parts):
+        if any(p in (".git", "__pycache__") for p in relative.parts):
             continue
         if path.is_symlink():
             fail(f"untrusted definition contains symlink: {path}")
@@ -334,6 +372,239 @@ def inspect(directory):
             info = srcinfo(text)
             subset(regular(scratch / "PKGBUILD").read_text(), info)
         return text
+
+
+def asset_patterns(project):
+    """Concrete defaults are persisted, not re-inferred during updates."""
+    return [f"{project}-*-arch.src.tar.gz", f"{project}-*-arch-source.tar.gz",
+            f"{project}-*-arch.tar.gz", f"{project}-*-arch-*.tar.gz",
+            f"{project}-arch-*.tar.gz", "*-arch*.tar.gz"]
+
+
+def validate_asset_patterns(patterns):
+    # Deliberately small portable glob language, shared with Rust.
+    if (not isinstance(patterns, list) or not 1 <= len(patterns) <= 32 or
+            any(not isinstance(p, str) or not 1 <= len(p) <= 256 or
+                not re.fullmatch(r"[A-Za-z0-9@._+*?\-]+", p) or
+                "-arch" not in p or not p.endswith(".tar.gz") for p in patterns) or
+            len(set(patterns)) != len(patterns)):
+        fail("asset_patterns must be unique basename globs containing -arch and ending .tar.gz; use * and ?")
+    return patterns
+
+
+def archive_policy(value):
+    exact(value, ("tag", "asset", "sha256", "asset_patterns"))
+    if not isinstance(value["tag"], str) or not value["tag"] or re.search(r"[\s\x00-\x1f\x7f-\x9f]", value["tag"]):
+        fail("invalid archive release tag")
+    safe_filename(value["asset"])
+    validate_asset_patterns(value["asset_patterns"])
+    if (not fnmatch.fnmatchcase(value["asset"], "*-arch*.tar.gz") or
+            not any(fnmatch.fnmatchcase(value["asset"], p) for p in value["asset_patterns"]) or
+            not isinstance(value["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", value["sha256"])):
+        fail("invalid archive asset or SHA256 provenance")
+
+
+def release_assets(source, release):
+    """Paginate separately: embedded GitHub release assets can be incomplete."""
+    identifier = release.get("id")
+    if type(identifier) is not int or identifier <= 0:
+        fail("release has no valid immutable API id")
+    result, page = [], 1
+    while True:
+        batch = gh_api(f"repos/{source}/releases/{identifier}/assets?per_page=100&page={page}")
+        if not isinstance(batch, list):
+            fail("malformed release assets response")
+        result.extend(batch)
+        if len(batch) < 100:
+            return result
+        page += 1
+
+
+def matching_assets(assets, patterns, selected=None):
+    validate_asset_patterns(patterns)
+    matches, seen = [], set()
+    for asset in assets:
+        if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
+            fail("malformed release asset")
+        name = asset["name"]
+        if not fnmatch.fnmatchcase(name, "*-arch*.tar.gz"):
+            continue
+        safe_filename(name)
+        ranks = [i for i, p in enumerate(patterns) if fnmatch.fnmatchcase(name, p)]
+        if not ranks or (selected is not None and name != selected):
+            continue
+        if name in seen:
+            fail(f"duplicate release asset name {name}; refuse ambiguous API data")
+        seen.add(name)
+        matches.append((min(ranks), name, asset))
+    matches.sort(key=lambda row: (row[0], row[1]))
+    if not matches:
+        available = ", ".join(str(a.get("name")) for a in assets)
+        fail(f"no Arch archive matches {patterns}, selection {selected!r}; available assets: {available}")
+    if len(matches) > 16:
+        fail("more than 16 matching archives; narrow --asset-pattern")
+    return [row[2] for row in matches]
+
+
+# Executed only in the disposable container; tests execute it against fixtures.
+# No extractall: validate every header before manually writing regular files.
+ARCHIVE_UNPACK = r'''
+import pathlib, tarfile, shutil, sys
+def unpack(source, destination):
+    destination = pathlib.Path(destination)
+    with tarfile.open(source, "r:gz") as archive:
+        members, names, total = [], {}, 0
+        for item in archive:
+            parts = item.name.split("/")
+            if (item.name.startswith("/") or "\\" in item.name or
+                    any(p == ".." for p in parts) or
+                    any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in item.name)):
+                raise RuntimeError("unsafe archive path: " + repr(item.name))
+            parts = [p for p in parts if p not in ("", ".")]
+            if not parts:
+                if item.isdir():
+                    continue
+                raise RuntimeError("empty archive file path")
+            name = "/".join(parts)
+            if name in names or not (item.isfile() or item.isdir()):
+                raise RuntimeError("duplicate path, link, or special archive member: " + name)
+            total += item.size
+            if len(members) >= 20000 or len(parts) > 32 or item.size < 0 or total > 1073741824:
+                raise RuntimeError("archive exceeds file-count, depth, or expanded-size limit")
+            names[name] = item.isdir()
+            members.append((item, parts))
+        for _, parts in members:
+            for depth in range(1, len(parts)):
+                if names.get("/".join(parts[:depth])) is False:
+                    raise RuntimeError("archive file/directory collision")
+        destination.mkdir()
+        for item, parts in members:
+            target = destination.joinpath(*parts)
+            if item.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(item) as data, target.open("xb") as output:
+                    shutil.copyfileobj(data, output)
+                target.chmod(item.mode & 0o777)
+if __name__ == "__main__":
+    unpack(sys.argv[1], sys.argv[2])
+'''
+
+
+class HTTPSOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, newurl):
+        if not newurl.startswith("https://"):
+            fail("HTTPS fetch redirected to insecure transport")
+        return super().redirect_request(request, response, code, message, headers, newurl)
+
+
+def https_open(request, *, timeout=60):
+    # Check every redirect hop, not just the final response URL.
+    return urllib.request.build_opener(HTTPSOnlyRedirect()).open(request, timeout=timeout)
+
+
+def fetch_archive(source, tag, asset):
+    name = safe_filename(asset["name"])
+    expected = f"https://github.com/{source}/releases/download/{urllib.parse.quote(tag, safe='')}/{name}"
+    if asset.get("browser_download_url") != expected or asset.get("state") != "uploaded":
+        fail(f"invalid or unfinished upstream asset {name}")
+    size = asset.get("size")
+    if type(size) is not int or not 0 < size <= 268435456:
+        fail("archive exceeds 256 MiB download limit or has invalid size")
+    request = urllib.request.Request(expected, headers={"User-Agent": "caur/1.1"})
+    with https_open(request, timeout=60) as response:
+        if not response.url.startswith("https://"):
+            fail("archive redirected to insecure transport")
+        data = response.read(size + 1)
+    if len(data) != size:
+        fail("archive size differs from GitHub metadata")
+    digest = hashlib.sha256(data).hexdigest()
+    if asset.get("digest") is not None and asset["digest"] != "sha256:" + digest:
+        fail("archive SHA256 differs from GitHub asset digest")
+    return data, digest
+
+
+def discover_archives(source, destination, patterns, selected=None):
+    slug(source)
+    patterns = patterns or asset_patterns(source.split("/")[1])
+    validate_asset_patterns(patterns)
+    releases, page = [], 1
+    while True:
+        batch = gh_api(f"repos/{source}/releases?per_page=100&page={page}")
+        if not isinstance(batch, list):
+            fail("malformed GitHub Releases response")
+        releases.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    candidate = eligible_release(releases, "^v?(?P<version>.+)$", "0")
+    if candidate is None:
+        fail("upstream has no eligible stable release")
+    release_version, release = candidate
+    tag = release["tag_name"]
+    assets = matching_assets(release_assets(source, release), patterns, selected)
+    destination = Path(destination)
+    destination.mkdir()
+    definitions, errors, inspected = [], [], 0
+    # Expansion uses no host extraction and no package shell code.
+    for index, asset in enumerate(assets):
+        data, digest = fetch_archive(source, tag, asset)
+        scratch = destination / str(index)
+        scratch.mkdir()
+        (scratch / "asset.tar.gz").write_bytes(data)
+        with arch(scratch) as container:
+            run(["docker", "network", "disconnect", "bridge", container])
+            exec_arch(container, "python -c " + shlex.quote(ARCHIVE_UNPACK) + " asset.tar.gz expanded")
+        expanded = scratch / "expanded"
+        paths = sorted(expanded.rglob("PKGBUILD"))
+        if not any(not path.is_dir() for path in paths):
+            errors.append(f'{asset["name"]}: no regular PKGBUILD found')
+        for path in paths:
+            if path.is_dir():
+                continue
+            regular(path)
+            if path.name != "PKGBUILD":
+                continue
+            relative = path.relative_to(expanded).as_posix()
+            inspected += 1
+            if inspected > 64:
+                fail("more than 64 PKGBUILD candidates; narrow --asset-pattern or --asset")
+            try:
+                text = inspect(path.parent)
+                info = srcinfo(text)
+                if info["version"] != release_version:
+                    fail("definition pkgver differs from release version")
+                definitions.append({"directory": str(path.parent), "pkgbuild_path": relative,
+                                    "srcinfo": text, "name": info["name"],
+                                    "archive": {"tag": tag, "asset": asset["name"], "sha256": digest,
+                                                "asset_patterns": patterns}})
+            except Exception as error:
+                errors.append(f'{asset["name"]}:{relative}: {error}')
+    if not definitions:
+        fail("no supported PKGBUILD found in matching archives; " + "; ".join(errors))
+    return {"definitions": definitions, "warnings": errors,
+            "revision": gh_api(f"repos/{source}/commits/{urllib.parse.quote(tag, safe='')}")["sha"]}
+
+
+def require_update_archive(source, release, policy, pkgbuild_path):
+    archive_policy(policy)
+    assets = matching_assets(release_assets(source, release), policy["asset_patterns"])
+    if len(assets) != 1:
+        fail("multiple matching update archives; narrow the saved asset_patterns policy")
+    # Do not import or execute this release's recipe. Managed PKGBUILD is authoritative.
+    data, _ = fetch_archive(source, release["tag_name"], assets[0])
+    with tempfile.TemporaryDirectory(prefix="caur-archive-layout-") as temp:
+        scratch = Path(temp)
+        (scratch / "asset.tar.gz").write_bytes(data)
+        with arch(scratch) as container:
+            run(["docker", "network", "disconnect", "bridge", container])
+            exec_arch(container, "python -c " + shlex.quote(ARCHIVE_UNPACK) + " asset.tar.gz expanded")
+        path = scratch / "expanded" / pkgbuild_path
+        if not path.exists():
+            fail(f"archive layout changed: {pkgbuild_path} is missing; review the new upstream layout")
+        regular(path)
+    return assets[0]
 
 
 def archive_info(path):
@@ -610,7 +881,7 @@ def download(url):
         fail("publication fetch must use HTTPS")
     request = urllib.request.Request(url, headers={"User-Agent": "caur/1.0", "Cache-Control": "no-cache"})
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with https_open(request, timeout=60) as response:
             if not response.url.startswith("https://"):
                 fail("publication fetch redirected to insecure transport")
             return response.read()
@@ -689,6 +960,9 @@ def updates():
                 print(f'{entry["name"]}: no eligible newer release')
                 continue
             new, release = candidate
+            if "release_archive" in entry["source"]:
+                require_update_archive(source, release, entry["source"]["release_archive"],
+                                       entry["source"]["pkgbuild_path"])
             old = entry["_info"]["version"]
             text = regular(entry["_path"] / "PKGBUILD").read_text()
             text, count = re.subn(r"(?m)^(\s*pkgver\s*=\s*).*$", lambda m: m[1] + shlex.quote(new), text)
@@ -1122,14 +1396,22 @@ def verify_https(config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("inspect", "validate", "updates", "open-prs", "publish",
+    parser.add_argument("operation", choices=("inspect", "archive-discover", "validate", "updates", "open-prs", "publish",
                                             "consumer", "current", "verify-https", "verify-directory", "published-versions"))
     parser.add_argument("path", nargs="?")
     parser.add_argument("--build", action="store_true")
+    parser.add_argument("--destination")
+    parser.add_argument("--asset-patterns", default="[]")
+    parser.add_argument("--asset")
     parser.add_argument("--require", action="store_true")
     parser.add_argument("--missing-published", action="store_true", help="Build only versions absent from a verified HTTPS predecessor")
     args = parser.parse_args()
-    if args.operation == "inspect":
+    if args.operation == "archive-discover":
+        if not args.path or not args.destination:
+            fail("archive-discover requires source repository and --destination")
+        print(json.dumps(discover_archives(args.path, args.destination,
+                                          json.loads(args.asset_patterns), args.asset)))
+    elif args.operation == "inspect":
         if not args.path:
             fail("inspect requires a package definition directory")
         print(json.dumps({"srcinfo": inspect(Path(args.path))}))

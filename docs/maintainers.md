@@ -138,3 +138,88 @@ deployment has no predecessor. CI rollback artifacts expire after 30 days.
 6. Publish consumer migration instructions and an explicit retirement date.
    Existing version-1 restore verification rejects an old-key predecessor after
    rotation; stage a fully verified new-key artifact before resuming automation.
+
+
+<!-- caur:archive-maintenance:start -->
+## Template 1.1.0 maintenance
+
+This section supersedes older template-specific upgrade/archive instructions
+elsewhere in this document. caur preserves all text outside these markers.
+Documentation differences do not block upgrades. The executable automation
+baseline, clean-working-tree and file-safety checks still apply.
+`caur upgrade` proposes migration `archive-assets-1.1.0` on a dedicated branch,
+validates it and opens a PR; review and merge before archive onboarding.
+
+## Custom Pages domains
+
+`github.pages_url` in `repository.yaml` may be a standard GitHub Pages URL or a
+verified custom DNS hostname, with an optional path. It must use HTTPS and have
+no trailing slash, credentials, port, query, fragment, encoded path or traversal.
+For a 1.0.0 repository whose Pages site already uses a custom domain, include the
+URL change in the same migration PR without first editing your working tree:
+
+```sh
+caur upgrade --pages-url https://www.merlos.org/caur-repo
+```
+
+The CLI verifies the proposed hostname/path against GitHub Pages `html_url`.
+An informational HTTP URL returned by that API is compared by hostname/path;
+configured endpoints and actual downloads must still use HTTPS. Mismatches
+display both URLs and do not assume which configuration is wrong.
+The URL override changes only the reviewed migration branch; it does not set
+DNS, CNAME, HTTPS settings or GitHub secrets. Keep account-level inherited
+domains intact; do not add a project CNAME merely to suppress a mismatch.
+
+On an already-current template, URL changes need a reviewed configuration and
+generated-documentation update. Existing consumers must update their pacman
+`Server` entry. Keep signatures/fingerprint verification enabled. CI continues
+using trusted configuration and signed HTTPS repository verification; custom
+domains do not require broader update-PAT permissions.
+
+## Import Arch release archives
+
+Template 1.1.0 adds archive onboarding when the upstream checkout contains no
+`PKGBUILD`. Explicit `--asset-pattern` or `--asset` opts into release archives
+even if checkout definitions exist. Only stable GitHub Releases are considered.
+caur tries package-specific conventions such as `NAME-*-arch.src.tar.gz`,
+`NAME-*-arch-source.tar.gz`, `NAME-*-arch.tar.gz`, `NAME-*-arch-*.tar.gz`, and
+`NAME-arch-*.tar.gz`, then the broader `*-arch*.tar.gz` fallback. All matches
+are combined and deduplicated; priority orders inspection, not ambiguous selection.
+
+```sh
+caur package add merlos/agenthub
+caur package add merlos/agenthub \
+  --asset-pattern 'agenthub-*-arch.src.tar.gz' \
+  --asset-pattern 'agenthub-*-arch-source.tar.gz' \
+  --asset agenthub-0.2.0-1-arch.src.tar.gz \
+  --pkgbuild agenthub/PKGBUILD
+```
+
+Repeated explicit patterns replace the defaults. Patterns are case-sensitive
+basename globs supporting `*` and `?`, must contain `-arch` and end `.tar.gz`.
+Quote them to avoid shell expansion. Sidecar checksums/signatures do not match.
+The example selects an asset; it does not certify that Agenthub's upstream
+recipe meets caur's architecture, sources, license-file or offline-build rules.
+
+Archives are expanded only inside isolated containers. Every regular `PKGBUILD`
+is discovered recursively: root, `src/`, named or arbitrary nested directories.
+Sibling `.SRCINFO` is optional and is always regenerated in isolation. The
+selected definition directory and supporting files are copied, not the whole
+archive. Nested application-source archives are not expanded during discovery.
+One supported definition is proposed; multiple require a terminal choice or
+explicit `--asset NAME` / `--pkgbuild PATH`. `--yes` never chooses arbitrarily.
+
+Archive imports use package schema 2 and record release tag, asset basename,
+SHA256, concrete patterns, internal definition path, and tag commit SHA. Existing
+checkout imports keep schema 1. Recorded archive values are onboarding provenance,
+not current-release state. The managed recipe remains authoritative.
+Updates require exactly one matching archive and the saved definition path.
+Missing assets, ambiguity or layout changes fail for review. Updates do not
+import new upstream recipes or guess changed source URLs.
+
+Archive limits: 256 MiB download, 1 GiB expanded contents, 20,000 entries, depth
+32, at most 16 matching assets and 64 inspected definitions. Traversal paths,
+links, special files and duplicate normalized paths are rejected. GitHub asset
+digests are checked when provided; a computed checksum is integrity provenance,
+not independent upstream-signature authentication.
+<!-- caur:archive-maintenance:end -->

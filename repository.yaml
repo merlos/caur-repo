@@ -3,7 +3,7 @@ github:
   owner: merlos
   repository: caur-repo
   default_branch: main
-  pages_url: https://merlos.github.io/caur-repo
+  pages_url: https://www.merlos.org/caur-repo
 repository:
   database_name: caur-repo
   architecture: x86_64
