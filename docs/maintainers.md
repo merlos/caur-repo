@@ -150,6 +150,51 @@ baseline, clean-working-tree and file-safety checks still apply.
 `caur upgrade` proposes migration `archive-assets-1.1.0` on a dedicated branch,
 validates it and opens a PR; review and merge before archive onboarding.
 
+## Template 2.0.0 build networking
+
+This guidance supersedes older offline-packaging and upgrade instructions,
+including text outside this managed section. Template 2.0.0 enables network
+access by default during `prepare()`, `build()`, `check()` and `package()`.
+Review recipes before building: scripts can contact external services and
+addresses reachable from Docker's bridge, including local-network services.
+Containers still receive no host home, Docker socket, signing or deployment secrets.
+
+To restrict networking, change `schema_version` to `3` in the package's
+`package.yaml` (keep all other metadata, including archive provenance), then add:
+
+```yaml
+build:
+  network:
+    prepare: true
+    build: false
+    package: false
+```
+
+Omitted stages default to `true`. `build.network: true` or `false` is shorthand
+for all three stages. `check()` follows `build`. Boolean values must be unquoted;
+unknown stages and invalid types are rejected. Schema 3 supports both checkout
+and archive imports. Existing schema 1/2 entries need no edits unless configuring
+networking, but their builds also default to enabled after upgrading. New
+checkout and archive imports on template 2.0.0 use schema 3.
+
+Setup, system dependency installation and declared source retrieval remain
+network-enabled; metadata inspection and archive expansion remain offline.
+Source verification callbacks follow the preparation policy during the clean
+build. Top-level PKGBUILD code inherits the active policy when sourced.
+Stages run in one makepkg invocation, preserving shell state and fakeroot.
+Network transitions are controlled by caur, not by giving scripts Docker access.
+These are stage policies, not a per-process security sandbox: background tasks
+share the container's active network. Do not treat untrusted recipes as safe.
+Build progress reports each policy. Offline failures suggest enabling the
+affected stage only when downloads are intentional; caur never retries online.
+
+`caur upgrade` proposes migration `build-network-2.0.0` from supported,
+fingerprinted 1.1.0 automation. From the supported 1.0.0 baseline it applies
+`archive-assets-1.1.0` then `build-network-2.0.0` in one reviewed PR.
+The confirmation and PR explicitly disclose the changed default.
+Executable edits block migration; preserve and reconcile them first. Updating
+the CLI alone does not update a managed repository's stored automation.
+
 ## Custom Pages domains
 
 `github.pages_url` in `repository.yaml` may be a standard GitHub Pages URL or a
@@ -199,7 +244,7 @@ Repeated explicit patterns replace the defaults. Patterns are case-sensitive
 basename globs supporting `*` and `?`, must contain `-arch` and end `.tar.gz`.
 Quote them to avoid shell expansion. Sidecar checksums/signatures do not match.
 The example selects an asset; it does not certify that Agenthub's upstream
-recipe meets caur's architecture, sources, license-file or offline-build rules.
+recipe meets caur's architecture, sources, license-file or build requirements.
 
 Archives are expanded only inside isolated containers. Every regular `PKGBUILD`
 is discovered recursively: root, `src/`, named or arbitrary nested directories.
