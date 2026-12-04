@@ -336,10 +336,20 @@ def copy_regular_tree(source, destination):
             target.chmod(path.stat().st_mode & 0o777)
 
 
+def builder_identity_setup(uid, gid):
+    if type(uid) is not int or type(gid) is not int or not 0 < uid < 4294967295 or not 0 <= gid < 4294967295:
+        fail("Arch builds require a non-root host user with valid numeric UID/GID")
+    # Bind-mounted workspaces already belong to the host user. Match that
+    # identity instead of chowning /work (which breaks sticky-/tmp cleanup).
+    return (f"(getent group {gid} >/dev/null || groupadd --gid {gid} builder) && "
+            f"useradd --create-home --no-user-group --non-unique --uid {uid} --gid {gid} builder")
+
+
 @contextlib.contextmanager
 def arch(directory, *, network=True):
     """No HOME, Docker socket, token, signing key, or host checkout is mounted."""
     directory = Path(directory).resolve()
+    identity = builder_identity_setup(os.getuid(), os.getgid())
     container = run(["docker", "run", "-d", "--rm", "--init", "--cap-drop=ALL",
                      "--cap-add=CHOWN", "--cap-add=SETUID", "--cap-add=SETGID",
                      "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER",
@@ -349,8 +359,7 @@ def arch(directory, *, network=True):
     try:
         run(["docker", "exec", container, "bash", "-euc",
              "pacman -Syu --noconfirm --needed base-devel pacman-contrib python "
-             "&& useradd -m builder && chown -R builder:builder /work "
-             "&& printf '\\nOPTIONS+=(!debug)\\n' >> /etc/makepkg.conf"])
+             "&& " + identity + " && printf '\\nOPTIONS+=(!debug)\\n' >> /etc/makepkg.conf"])
         yield container
     finally:
         # Cleanup errors must not replace the original failure.
