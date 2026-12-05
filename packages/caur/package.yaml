@@ -1,0 +1,22 @@
+schema_version: 3
+name: caur
+source:
+  repository: merlos/caur
+  imported_revision: 7802b21c4ea405485c2abfd8c82cb3430925f070
+  pkgbuild_path: PKGBUILD
+  release_archive:
+    tag: v0.1.0
+    asset: caur-0.1.0-arch.src.tar.gz
+    sha256: fe1c62867a13340ebdf4f945f837e2ac3b729594acca314ca7eb90cbb9ce1cef
+    asset_patterns:
+    - caur-*-arch.src.tar.gz
+    - caur-*-arch-source.tar.gz
+    - caur-*-arch.tar.gz
+    - caur-*-arch-*.tar.gz
+    - caur-arch-*.tar.gz
+    - '*-arch*.tar.gz'
+updates:
+  source: github-releases
+  version_pattern: ^v?(?P<version>.+)$
+  include_prereleases: false
+enabled: true
