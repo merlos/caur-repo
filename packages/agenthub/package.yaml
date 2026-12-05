@@ -1,0 +1,22 @@
+schema_version: 3
+name: agenthub
+source:
+  repository: merlos/agenthub
+  imported_revision: cb76a6ac77e226c459fd42128efc394f86b709ac
+  pkgbuild_path: agenthub/PKGBUILD
+  release_archive:
+    tag: v0.2.1
+    asset: agenthub-0.2.1-1-arch.src.tar.gz
+    sha256: bec350d75984269c4038933f6cea8621176330256b8910313c343444e3dbb19a
+    asset_patterns:
+    - agenthub-*-arch.src.tar.gz
+    - agenthub-*-arch-source.tar.gz
+    - agenthub-*-arch.tar.gz
+    - agenthub-*-arch-*.tar.gz
+    - agenthub-arch-*.tar.gz
+    - '*-arch*.tar.gz'
+updates:
+  source: github-releases
+  version_pattern: ^v?(?P<version>.+)$
+  include_prereleases: false
+enabled: true

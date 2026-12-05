@@ -48,7 +48,7 @@ After this setup, `yay` and `paru` use the same binary repository through pacman
 
 ## Maintained package definitions
 
-No enabled package definitions yet.
+- `agenthub` — [source](https://github.com/merlos/agenthub) (reviewed definition; publication pending until a successful build)
 
 
 The [published catalog](site/index.html) is generated from verified publication artifacts, not unbuilt definitions. Visit the configured Pages URL for current binaries.

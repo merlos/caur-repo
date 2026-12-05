@@ -1,0 +1,21 @@
+pkgbase = agenthub
+	pkgdesc = Local OpenAI-compatible gateway for desktop applications
+	pkgver = 0.2.1
+	pkgrel = 1
+	url = https://github.com/merlos/agenthub
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	makedepends = cargo
+	makedepends = nodejs
+	makedepends = npm
+	makedepends = rust
+	depends = webkit2gtk-4.1
+	depends = gtk3
+	depends = libsecret
+	depends = dbus
+	options = !lto
+	source = agenthub-0.2.1.tar.gz::https://github.com/merlos/agenthub/releases/download/v0.2.1/agenthub-0.2.1-source.tar.gz
+	sha256sums = c5a7e5152302703fcde687a05467910f68ec279d1674ef4e8e33e7846d130e38
+
+pkgname = agenthub
