@@ -1,0 +1,24 @@
+pkgbase = caur
+	pkgdesc = Manage signed custom Arch Linux package repositories on GitHub Pages
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/merlos/caur
+	arch = x86_64
+	license = MIT
+	makedepends = rust
+	depends = git
+	depends = github-cli
+	depends = gnupg
+	depends = docker
+	depends = python
+	depends = python-yaml
+	depends = pacman
+	depends = pacman-contrib
+	depends = libarchive
+	depends = base-devel
+	depends = devtools
+	options = !debug
+	source = https://github.com/merlos/caur/releases/download/v0.1.0/caur-0.1.0.tar.gz
+	sha256sums = 241a8a6482b0b7512247586729ceea6e450e7b40535f4cdff032c0fbd0305e35
+
+pkgname = caur
