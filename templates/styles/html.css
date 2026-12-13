@@ -1,1 +1,12 @@
-/* Intentionally empty: the pure HTML style uses browser-native presentation. */
+/* The pure HTML style keeps browser-native presentation with only functional layout. */
+[hidden] { display: none !important; }
+.setup-tabs { display: flex; gap: .5rem; }
+.command { display: flex; gap: .5rem; align-items: stretch; }
+.command pre { flex: 1; }
+.copy-status { display: block; }
+.package-grid { display: grid; gap: 1rem; }
+.package-card { border: 1px solid; padding: 1rem; }
+.package-card > header { display: flex; justify-content: space-between; gap: 1rem; }
+.package-version span { display: block; }
+footer .identity { margin-top: 2rem; border-top: 1px solid; }
+@media (max-width: 38rem) { .command, .package-card > header { display: block; } }
