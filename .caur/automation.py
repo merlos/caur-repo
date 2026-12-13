@@ -1304,19 +1304,19 @@ def github_identity(config):
     return target
 
 
-def download(url, *, cache_key=None):
+def download(url, *, accept_encoding="deflate"):
     if not url.startswith("https://"):
         fail("publication fetch must use HTTPS")
-    if cache_key is not None:
-        if not isinstance(cache_key, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", cache_key):
-            fail("invalid publication cache key")
-        separator = "&" if "?" in url else "?"
-        url += separator + "caur-cache=" + urllib.parse.quote(cache_key, safe="")
-    request = urllib.request.Request(url, headers={"User-Agent": "caur/1.0", "Cache-Control": "no-cache"})
+    request = urllib.request.Request(url, headers={"User-Agent": "caur/1.0",
+                                                  "Accept-Encoding": accept_encoding,
+                                                  "Cache-Control": "no-cache, no-store, max-age=0",
+                                                  "Pragma": "no-cache"})
     try:
         with https_open(request, timeout=60) as response:
             if not response.url.startswith("https://"):
                 fail("publication fetch redirected to insecure transport")
+            if response.headers.get("Content-Encoding"):
+                fail("publication fetch applied a content encoding; exact-byte verification unavailable")
             return response.read()
     except urllib.error.HTTPError:
         raise
@@ -1324,16 +1324,24 @@ def download(url, *, cache_key=None):
         fail(f"HTTPS fetch failed for {url}: {error}; retry after resolving network access")
 
 
+def download_verified(urls, expected):
+    for url in urls:
+        for encoding in ("deflate", "identity", "br"):
+            content = download(url, accept_encoding=encoding)
+            if hashlib.sha256(content).hexdigest() == expected:
+                return content
+    fail("previous published file checksum mismatch after verified CDN variants")
+
+
 def manifest(config, *, optional=False):
     url = config["github"]["pages_url"] + "/manifest.json"
-    cache_key = str(time.time_ns())
     try:
-        value = json.loads(download(url, cache_key=cache_key))
+        value = json.loads(download(url))
     except urllib.error.HTTPError as error:
         if error.code == 404 and optional:
             # A missing manifest is not proof of an empty repository: refuse if an index exists.
             try:
-                download(config["github"]["pages_url"] + "/index.html", cache_key=cache_key)
+                download(config["github"]["pages_url"] + "/index.html")
             except urllib.error.HTTPError as index_error:
                 if index_error.code == 404:
                     return None
@@ -1559,14 +1567,19 @@ def fetch_previous(config, destination):
     if value is None:
         return None
     destination.mkdir(parents=True, exist_ok=True)
+    db = config["repository"]["database_name"]
     for filename, expected in value["files"].items():
         safe_filename(filename)
         path = destination / filename
-        # GitHub Pages can expose a new manifest while an unversioned file URL is
-        # still cached from the preceding atomic deployment. Key each request by
-        # its authenticated manifest digest so CDN state cannot mix deployments.
-        path.write_bytes(download(config["github"]["pages_url"] + "/" + urllib.parse.quote(filename),
-                                  cache_key=expected))
+        sources = [filename]
+        pairs = {f"{db}.db": f"{db}.db.tar.gz", f"{db}.files": f"{db}.files.tar.gz",
+                 f"{db}.db.sig": f"{db}.db.tar.gz.sig", f"{db}.files.sig": f"{db}.files.tar.gz.sig"}
+        for alias, canonical in pairs.items():
+            other = canonical if filename == alias else alias if filename == canonical else None
+            if other and value["files"].get(other) == expected:
+                sources.append(other)
+        urls = [config["github"]["pages_url"] + "/" + urllib.parse.quote(source) for source in sources]
+        path.write_bytes(download_verified(urls, expected))
         if checksum(path) != expected:
             fail(f"previous published file checksum mismatch: {filename}")
     write_json(destination / "manifest.json", value)
