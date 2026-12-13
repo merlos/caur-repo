@@ -1304,9 +1304,14 @@ def github_identity(config):
     return target
 
 
-def download(url):
+def download(url, *, cache_key=None):
     if not url.startswith("https://"):
         fail("publication fetch must use HTTPS")
+    if cache_key is not None:
+        if not isinstance(cache_key, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", cache_key):
+            fail("invalid publication cache key")
+        separator = "&" if "?" in url else "?"
+        url += separator + "caur-cache=" + urllib.parse.quote(cache_key, safe="")
     request = urllib.request.Request(url, headers={"User-Agent": "caur/1.0", "Cache-Control": "no-cache"})
     try:
         with https_open(request, timeout=60) as response:
@@ -1321,13 +1326,14 @@ def download(url):
 
 def manifest(config, *, optional=False):
     url = config["github"]["pages_url"] + "/manifest.json"
+    cache_key = str(time.time_ns())
     try:
-        value = json.loads(download(url))
+        value = json.loads(download(url, cache_key=cache_key))
     except urllib.error.HTTPError as error:
         if error.code == 404 and optional:
             # A missing manifest is not proof of an empty repository: refuse if an index exists.
             try:
-                download(config["github"]["pages_url"] + "/index.html")
+                download(config["github"]["pages_url"] + "/index.html", cache_key=cache_key)
             except urllib.error.HTTPError as index_error:
                 if index_error.code == 404:
                     return None
@@ -1556,7 +1562,11 @@ def fetch_previous(config, destination):
     for filename, expected in value["files"].items():
         safe_filename(filename)
         path = destination / filename
-        path.write_bytes(download(config["github"]["pages_url"] + "/" + urllib.parse.quote(filename)))
+        # GitHub Pages can expose a new manifest while an unversioned file URL is
+        # still cached from the preceding atomic deployment. Key each request by
+        # its authenticated manifest digest so CDN state cannot mix deployments.
+        path.write_bytes(download(config["github"]["pages_url"] + "/" + urllib.parse.quote(filename),
+                                  cache_key=expected))
         if checksum(path) != expected:
             fail(f"previous published file checksum mismatch: {filename}")
     write_json(destination / "manifest.json", value)
