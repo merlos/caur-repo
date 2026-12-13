@@ -458,7 +458,7 @@ def arch(directory, *, network=True):
     directory = Path(directory).resolve()
     identity = builder_identity_setup(os.getuid(), os.getgid())
     progress("Starting an isolated Arch container (the image may need downloading)...")
-    container = run(["docker", "run", "-d", "--rm", "--init", "--cap-drop=ALL",
+    container = run(["docker", "run", "-d", "--rm", "--cap-drop=ALL",
                      "--cap-add=CHOWN", "--cap-add=SETUID", "--cap-add=SETGID",
                      "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER",
                      "--security-opt=no-new-privileges", "--pids-limit=512", "--memory=6g",
