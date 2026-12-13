@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""caur template 2.2.0 automation. Only this file and templates are generated.
+"""caur template 2.3.0 automation. Only this file and templates are generated.
 
 Untrusted package shell code runs exclusively in disposable Arch containers.
 Signing never invokes PKGBUILD code. Secrets are never passed to containers.
@@ -336,7 +336,7 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
@@ -379,7 +379,7 @@ def load():
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
         entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge", "build"), (1, 2, 3))
-        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0"):
+        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0"):
             fail("package schema 3 requires template 2.0.0; run caur upgrade")
         if "build" in entry and entry["schema_version"] != 3:
             fail("build settings require package schema 3 and template 2.0.0")
@@ -393,7 +393,7 @@ def load():
         if entry["schema_version"] != 3 and (entry["schema_version"] == 2) != ("release_archive" in source):
             fail("package schema 2 requires release_archive; checkout imports use schema 1")
         if "release_archive" in source:
-            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0"):
+            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0"):
                 fail("release-archive packages require template 1.1.0; run caur upgrade")
             archive_policy(source["release_archive"])
         slug(source["repository"])
@@ -1102,8 +1102,8 @@ def check_docs(config, packages):
             if not re.fullmatch(r"[^@]+@[a-f0-9]{40}", action):
                 fail(f"third-party action must use an immutable commit: {action}")
     template = regular("templates/index.html.tmpl").read_text()
-    if "<script" in template.lower():
-        fail("catalog must work without JavaScript")
+    if template.lower().count("<script>") != 1 or template.lower().count("</script>") != 1 or re.search(r"<script\s+[^>]*src=", template, re.I):
+        fail("catalog must contain exactly one reviewed inline progressive-enhancement script")
     regular("templates/setup.sh.tmpl")
     for style in ("modern", "tui", "minimalist", "html"):
         regular(Path("templates/styles") / f"{style}.css")
@@ -1617,24 +1617,37 @@ def retain(config, packages, records):
 def render_site(config, packages, directory, records):
     enabled = {entry["name"] for entry in packages if entry["enabled"]}
     active = [record for record in records if record["name"] in enabled]
-    rows = []
-    for record in sorted(active, key=lambda p: (p["name"], p["version"])):
+    cards = []
+    for index, record in enumerate(sorted(active, key=lambda p: (p["name"], p["version"]))):
         name = html.escape(record["name"])
         filename = html.escape(safe_filename(record["artifact_filename"]), quote=True)
         signature = html.escape(safe_filename(record["signature_filename"]), quote=True)
-        rows.append("<tr>" + f'<th scope="row">{name}</th>'
-                    f'<td>{html.escape(record["description"])}</td>'
-                    f'<td>{html.escape(record["version"])}</td>'
-                    f'<td>{html.escape(record["architecture"])}</td>'
-                    f'<td><a href="https://github.com/{html.escape(slug(record["source_repository"]))}">Source</a></td>'
-                    f'<td><a href="{filename}">{filename}</a><br><a href="{signature}">Signature</a></td>'
-                    f'<td><code>{html.escape(record["checksum"])}</code></td>'
-                    f'<td>{html.escape(record["publication_time"])}</td></tr>')
-    catalog = ('<div class="table"><table><caption>Verified published packages</caption><thead><tr>'
-               '<th scope="col">Name</th><th scope="col">Description</th><th scope="col">Version</th>'
-               '<th scope="col">Architecture</th><th scope="col">Source</th><th scope="col">Files</th>'
-               '<th scope="col">SHA-256</th><th scope="col">Published (UTC)</th>'
-               '</tr></thead><tbody>' + "".join(rows) + "</tbody></table></div>") if rows else "<p>No enabled packages published yet.</p>"
+        published = datetime.datetime.fromisoformat(record["publication_time"])
+        if published.tzinfo is None:
+            fail("package publication time must include a timezone")
+        exact_time = html.escape(record["publication_time"], quote=True)
+        friendly_time = html.escape(published.astimezone(datetime.timezone.utc).strftime("%d %b %Y"))
+        command_id = f"package-command-{index}"
+        command = f"sudo pacman -S {name}"
+        cards.append(
+            f'<article class="package-card"><header><div><h3>{name}</h3>'
+            f'<p>{html.escape(record["description"])}</p></div>'
+            f'<p class="package-version"><span>Version {html.escape(record["version"])}</span> '
+            f'<span>{html.escape(record["architecture"])}</span></p></header>'
+            f'<dl class="package-summary"><div><dt>Published</dt><dd><time datetime="{exact_time}" '
+            f'title="{exact_time}" data-relative>{friendly_time}</time></dd></div>'
+            f'<div><dt>Source</dt><dd><a href="https://github.com/{html.escape(slug(record["source_repository"]), quote=True)}">'
+            f'{html.escape(record["source_repository"])}</a></dd></div></dl>'
+            f'<div class="command package-command"><pre><code id="{command_id}">{command}</code></pre>'
+            f'<button type="button" class="copy" data-copy-source="{command_id}" hidden>Copy'
+            f'<span class="copy-status" aria-live="polite"></span></button></div>'
+            '<details class="package-details"><summary>Package files and verification</summary><dl>'
+            f'<div><dt>Package</dt><dd><a href="{filename}">{filename}</a></dd></div>'
+            f'<div><dt>Signature</dt><dd><a href="{signature}">{signature}</a></dd></div>'
+            f'<div><dt>SHA-256</dt><dd><code>{html.escape(record["checksum"])}</code></dd></div>'
+            '</dl></details></article>')
+    catalog = ('<div class="package-grid" aria-label="Verified published packages">' +
+               "".join(cards) + "</div>") if cards else "<p>No enabled packages published yet.</p>"
     template = regular("templates/index.html.tmpl").read_text()
     substitutions = {"database": html.escape(config["repository"]["database_name"]),
                      "pages_url": html.escape(config["github"]["pages_url"], quote=True),
