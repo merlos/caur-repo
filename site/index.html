@@ -1,27 +1,35 @@
 <!doctype html>
-<!-- Generated from repository.yaml, this template, and verified publication artifacts.
-     Edit the template; do not edit generated index.html. No JavaScript required. -->
+<!-- Generated from repository.yaml, this template, the selected stylesheet, and verified publication artifacts.
+     Edit managed templates and configuration; do not edit generated index.html. No JavaScript required. -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>caur-repo — signed Arch packages</title>
-  <style>
-    body { max-width: 72rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.6 system-ui; color: #17202a; background: #fff; }
-    a { color: #0645ad; } a:focus-visible { outline: 3px solid #964000; outline-offset: 3px; }
-    pre { background: #f1f3f5; padding: 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-    table { border-collapse: collapse; width: 100%; } th, td { border: 1px solid #68737d; padding: .6rem; text-align: left; overflow-wrap: anywhere; }
-    .table { overflow-x: auto; } code { overflow-wrap: anywhere; }
-  </style>
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header><h1>caur-repo</h1><p>A signed binary package repository for Arch Linux x86_64. Packages and repository databases require signatures.</p></header>
+<header class="hero">
+  <p class="eyebrow">caur package repository</p>
+  <h1>caur-repo</h1>
+  <p class="lede">A signed binary package repository for Arch Linux x86_64. Packages and repository databases require signatures.</p>
+</header>
 <main>
-<section aria-labelledby="identity"><h2 id="identity">Repository identity</h2>
-<p>Server: <a href="https://www.merlos.org/caur-repo">https://www.merlos.org/caur-repo</a></p>
-<p>Public key: <a href="repository-signing-key.asc">repository-signing-key.asc</a></p>
-<p>Full fingerprint: <code>7B3B5A9276002717DCCD9FE4C49B656B59821BCF</code>. Verify through a separate maintainer-controlled channel.</p></section>
-<section aria-labelledby="install"><h2 id="install">Installation and key verification</h2><pre>Only x86_64 is supported. Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
+<section class="card identity" aria-labelledby="identity"><h2 id="identity">Repository identity</h2>
+<dl><div><dt>Server</dt><dd><a href="https://www.merlos.org/caur-repo">https://www.merlos.org/caur-repo</a></dd></div><div><dt>Public key</dt><dd><a href="repository-signing-key.asc">repository-signing-key.asc</a></dd></div><div><dt>Full fingerprint</dt><dd><code>7B3B5A9276002717DCCD9FE4C49B656B59821BCF</code></dd></div></dl>
+<p>Verify the fingerprint through a separate maintainer-controlled channel. This download page alone does not prove authenticity.</p></section>
+<section class="card quick-start" aria-labelledby="quick-start"><h2 id="quick-start">Guided setup</h2>
+<div class="warning" role="note"><strong>Warning:</strong> Download and review administrative scripts before running them. The direct command is convenient, but reviewing the script first is safer.</div>
+<p>The guided script previews every action, asks for confirmation through the terminal, logs every step, and prints a final summary.</p>
+<h3>Direct command</h3><pre><code>curl --fail --silent --show-error --location https://www.merlos.org/caur-repo/setup.sh | bash</code></pre>
+<h3>Recommended: download and review first</h3><pre><code>curl --fail --silent --show-error --location \
+  --output caur-setup.sh \
+  https://www.merlos.org/caur-repo/setup.sh
+less caur-setup.sh
+bash caur-setup.sh</code></pre>
+<p><a class="button" href="setup.sh">Review setup.sh</a></p></section>
+<section class="card manual" aria-labelledby="manual"><h2 id="manual">Manual installation</h2><pre>Only x86_64 is supported. Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
 
 Expected fingerprint: `7B3B5A9276002717DCCD9FE4C49B656B59821BCF`
 
@@ -61,14 +69,15 @@ sudo pacman -S &lt;package-name&gt;
 
 After this setup, `yay` and `paru` use the same binary repository through pacman. Never disable signature verification.
 </pre></section>
-<section aria-labelledby="packages"><h2 id="packages">Published packages</h2><p>No packages published yet. Package definitions are not the published catalog.</p><p><a href="packages.json">Machine-readable catalog</a></p></section>
-<section aria-labelledby="troubleshooting"><h2 id="troubleshooting">Troubleshooting</h2>
+<section class="card packages" aria-labelledby="packages"><h2 id="packages">Published packages</h2><p>No packages published yet. Package definitions are not the published catalog.</p><p><a href="packages.json">Machine-readable catalog</a></p></section>
+<section class="card troubleshooting" aria-labelledby="troubleshooting"><h2 id="troubleshooting">Troubleshooting</h2>
 <ul>
-<li>Unknown key: download the public key and independently compare its full fingerprint before importing and locally signing it.</li>
-<li>Invalid signature: stop installation, refresh the public key through a verified maintainer channel, and contact the maintainer. Never disable signature checks.</li>
-<li>Refresh failure: check the HTTPS server URL, network access, and Pages deployment status. Retry <code>sudo pacman -Syy</code> after resolving the error.</li>
-<li>Unsupported architecture: only x86_64 systems are supported; packages marked any are usable within that repository.</li>
+<li><strong>Unknown key:</strong> download the public key and independently compare its full fingerprint before importing and locally signing it.</li>
+<li><strong>Invalid signature:</strong> stop installation, refresh the public key through a verified maintainer channel, and contact the maintainer. Never disable signature checks.</li>
+<li><strong>Refresh failure:</strong> check the HTTPS server URL, network access, and Pages deployment status. Retry <code>sudo pacman -Syy</code> after resolving the error.</li>
+<li><strong>Unsupported architecture:</strong> only x86_64 systems are supported; packages marked any are usable within that repository.</li>
 </ul></section>
 </main>
+<footer><p>Generated by caur. Security checks are part of the repository, not optional workarounds.</p></footer>
 </body>
 </html>

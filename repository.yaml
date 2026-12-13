@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 github:
   owner: merlos
   repository: caur-repo
@@ -15,3 +15,5 @@ retention:
 signing:
   fingerprint: 7B3B5A9276002717DCCD9FE4C49B656B59821BCF
   public_key_file: repository-signing-key.asc
+website:
+  style: modern

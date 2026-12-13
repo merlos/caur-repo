@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""caur template 2.0.0 automation. Only this file and templates are generated.
+"""caur template 2.2.0 automation. Only this file and templates are generated.
 
 Untrusted package shell code runs exclusively in disposable Arch containers.
 Signing never invokes PKGBUILD code. Secrets are never passed to containers.
@@ -336,12 +336,21 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
             fail(f"{key} must be a semantic version")
-    config = document("repository.yaml", ("schema_version", "github", "repository", "updates", "retention", "signing"))
+    config = document("repository.yaml", ("schema_version", "github", "repository", "updates", "retention", "signing"), ("website",), (1, 2))
+    if config["schema_version"] == 1:
+        if "website" in config:
+            fail("repository schema 1 does not support website settings")
+    else:
+        if "website" not in config:
+            fail("repository schema 2 requires website settings")
+        exact(config["website"], ("style",))
+        if config["website"]["style"] not in ("modern", "tui", "minimalist", "html"):
+            fail("invalid website style")
     exact(config["github"], ("owner", "repository", "default_branch", "pages_url"))
     gh = config["github"]
     slug(f'{gh["owner"]}/{gh["repository"]}')
@@ -370,7 +379,7 @@ def load():
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
         entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge", "build"), (1, 2, 3))
-        if entry["schema_version"] == 3 and metadata["template_version"] != "2.0.0":
+        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0"):
             fail("package schema 3 requires template 2.0.0; run caur upgrade")
         if "build" in entry and entry["schema_version"] != 3:
             fail("build settings require package schema 3 and template 2.0.0")
@@ -384,7 +393,7 @@ def load():
         if entry["schema_version"] != 3 and (entry["schema_version"] == 2) != ("release_archive" in source):
             fail("package schema 2 requires release_archive; checkout imports use schema 1")
         if "release_archive" in source:
-            if metadata["template_version"] not in ("1.1.0", "2.0.0"):
+            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0"):
                 fail("release-archive packages require template 1.1.0; run caur upgrade")
             archive_policy(source["release_archive"])
         slug(source["repository"])
@@ -449,8 +458,6 @@ def arch(directory, *, network=True):
     directory = Path(directory).resolve()
     identity = builder_identity_setup(os.getuid(), os.getgid())
     progress("Starting an isolated Arch container (the image may need downloading)...")
-    # Docker's --init mounts /usr/bin/docker-init, colliding with Arch's docker
-    # package during upgrades. Use sleep as PID 1; finally forcibly removes it.
     container = run(["docker", "run", "-d", "--rm", "--cap-drop=ALL",
                      "--cap-add=CHOWN", "--cap-add=SETUID", "--cap-add=SETGID",
                      "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER",
@@ -1019,6 +1026,24 @@ After this setup, `yay` and `paru` use the same binary repository through pacman
 """
 
 
+def website_style(config):
+    return config.get("website", {}).get("style", "modern")
+
+
+def selected_style(config):
+    return regular(Path("templates/styles") / f"{website_style(config)}.css").read_text()
+
+
+def setup_script(config):
+    template = regular("templates/setup.sh.tmpl").read_text()
+    values = {"database": config["repository"]["database_name"],
+              "pages_url": config["github"]["pages_url"],
+              "fingerprint": config["signing"]["fingerprint"]}
+    for key, value in values.items():
+        template = template.replace("{{" + key + "}}", value)
+    return template
+
+
 def markdown_html(text):
     """Small, safe renderer for generated setup text; supports code and paragraphs."""
     output, paragraph, code = [], [], None
@@ -1065,6 +1090,12 @@ def check_docs(config, packages):
         fail("README generated content is stale; regenerate with caur package maintenance")
     for path in Path(".github/workflows").glob("*.yml"):
         text = regular(path).read_text()
+        workflow = yaml.load(text, Loader=yaml.BaseLoader)
+        if not isinstance(workflow, dict) or not isinstance(workflow.get("jobs"), dict):
+            fail(f"invalid workflow structure: {path}")
+        for job in workflow["jobs"].values():
+            if not isinstance(job, dict) or not isinstance(job.get("steps"), list):
+                fail(f"invalid workflow job: {path}")
         if "pull_request_target" in text:
             fail("pull_request_target must never execute package code with secrets")
         for action in re.findall(r"uses:\s*([^\s#]+)", text):
@@ -1073,6 +1104,9 @@ def check_docs(config, packages):
     template = regular("templates/index.html.tmpl").read_text()
     if "<script" in template.lower():
         fail("catalog must work without JavaScript")
+    regular("templates/setup.sh.tmpl")
+    for style in ("modern", "tui", "minimalist", "html"):
+        regular(Path("templates/styles") / f"{style}.css")
 
 
 def validate(do_build, only_missing=False):
@@ -1111,6 +1145,98 @@ def validate(do_build, only_missing=False):
             render_site(config, packages, directory, [])
     print("Validated schemas, documentation, metadata, and isolated builds." if do_build else
           "Validated schemas, documentation, and isolated metadata.")
+
+
+def publication_candidates(packages, records):
+    """Shared purge filtering for production publication and inexpensive PR tests."""
+    purged = {entry["name"] for entry in packages if entry.get("purge")}
+    return [record for record in records if record["name"] not in purged]
+
+
+def pr_plan(base, packages):
+    """Derive scope from Git, never from user-controlled PR labels or titles."""
+    if not base or base == "0" * 40:
+        return [p for p in packages if p["enabled"]], {}
+    if not SHA.fullmatch(base):
+        fail("PR validation requires an immutable base commit SHA")
+    run(["git", "cat-file", "-e", f"{base}^{{commit}}"])
+    changed = set(run(["git", "diff", "--name-only", "-z", base, "HEAD"]).split("\0")) - {""}
+    old_files = set(run(["git", "ls-tree", "-r", "--name-only", "-z", base, "--", "packages"]).split("\0"))
+    old = {}
+    for path in sorted(old_files):
+        if re.fullmatch(r"packages/[^/]+/package\.yaml", path):
+            entry = yaml.safe_load(run(["git", "show", f"{base}:{path}"]))
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+                fail("invalid package metadata on the PR base")
+            old[entry["name"]] = entry
+    current = {p["name"]: p for p in packages}
+    if set(old) - set(current):
+        fail("do not delete tracked package definitions; disable or purge explicitly")
+    # Automation or publication/build workflow edits can affect every recipe.
+    broad = any(path.startswith(".caur/") or
+                path in (".github/workflows/validate.yml", ".github/workflows/publish.yml")
+                for path in changed)
+    selected = []
+    for entry in packages:
+        prefix = f'packages/{entry["name"]}/'
+        affected = broad or any(path.startswith(prefix) for path in changed)
+        if affected and entry["enabled"]:
+            selected.append(entry)
+    return selected, old
+
+
+def check_definition_site(config):
+    """Check the committed definition preview, not the deployed package catalog."""
+    escape = lambda value: html.escape(value, quote=True).replace("&#x27;", "&#39;")
+    template = regular("templates/index.html.tmpl").read_text()
+    expected = (template.replace("{{database}}", escape(config["repository"]["database_name"]))
+                .replace("{{pages_url}}", escape(config["github"]["pages_url"]))
+                .replace("{{fingerprint}}", escape(config["signing"]["fingerprint"]))
+                .replace("{{setup}}", "<pre>" + escape(installation(config)) + "</pre>")
+                .replace("{{catalog}}", "<p>No packages published yet. Package definitions are not the published catalog.</p>"))
+    if regular("site/index.html").read_text() != expected:
+        fail("generated definition website is stale")
+    if json.loads(regular("site/packages.json").read_text()) != []:
+        fail("definition preview must not claim packages are already published")
+    if regular("site/setup.sh").read_text() != setup_script(config):
+        fail("generated setup script is stale")
+    if regular("site/style.css").read_text() != selected_style(config):
+        fail("generated website stylesheet is stale")
+
+
+def pr_validate(base):
+    config, packages = load()
+    check_docs(config, packages)
+    check_definition_site(config)
+    with keyring(config):
+        pass  # Public-key fingerprint/expiry check only; no signing credentials.
+    selected, old = pr_plan(base, packages)
+    # Exercise the exact production purge filter for multiple versions without
+    # downloads, Docker, version comparisons, signing or deployment.
+    records = [{"name": name, "version": version}
+               for name in old for version in ("previous", "current")]
+    kept = publication_candidates(packages, records)
+    kept_names = {r["name"] for r in kept}
+    for entry in packages:
+        if entry["name"] in old:
+            expected = not entry.get("purge", False)
+            if (entry["name"] in kept_names) != expected:
+                fail("publication selection does not match disable/purge metadata")
+    expected_catalog = {p["name"] for p in packages if p["enabled"]}
+    readme = regular("README.md").read_text().split(START, 1)[1].split(END, 1)[0]
+    actual_catalog = set(re.findall(r"^- `([^`]+)` — \[source\]", readme, re.M))
+    if actual_catalog != expected_catalog:
+        fail("generated catalog does not match enabled packages")
+    output = WORK / "build"
+    output.mkdir(parents=True, exist_ok=True)
+    for entry in selected:
+        # build() verifies sources, compares regenerated .SRCINFO and inspects
+        # returned package name/version/architecture. Never execute recipes here.
+        build(entry, output)
+    write_json(output / "build-state.json",
+               {"schema_version": 1, "packages": [p["name"] for p in selected]})
+    print(f"PR validation passed: configuration, documentation, public key and "
+          f"publication selection; {len(selected)} affected package build(s). Nothing published.")
 
 
 def compare(left, right):
@@ -1217,7 +1343,7 @@ def manifest(config, *, optional=False):
     for name, checksum in value["files"].items():
         safe_filename(name)
         db = re.escape(config["repository"]["database_name"])
-        allowed = (name in ("index.html", "packages.json", "repository-signing-key.asc") or
+        allowed = (name in ("index.html", "packages.json", "repository-signing-key.asc", "setup.sh", "style.css") or
                    re.fullmatch(rf"{db}\.(?:db|files)(?:\.tar\.gz)?(?:\.sig)?", name) or
                    re.fullmatch(r"[a-z0-9][a-z0-9@._+\-]*\.pkg\.tar\.zst(?:\.sig)?", name))
         if not allowed:
@@ -1473,10 +1599,8 @@ def database(config, directory):
 
 def retain(config, packages, records):
     by_name = {}
-    purged = {entry["name"] for entry in packages if entry.get("purge")}
-    for record in records:
-        if record["name"] not in purged:
-            by_name.setdefault(record["name"], []).append(record)
+    for record in publication_candidates(packages, records):
+        by_name.setdefault(record["name"], []).append(record)
     result = []
     count = config["retention"]["versions_per_package"]
     for name, group in sorted(by_name.items()):
@@ -1520,6 +1644,9 @@ def render_site(config, packages, directory, records):
         template = template.replace("{{" + key + "}}", value)
     (directory / "index.html").write_text(template)
     write_json(directory / "packages.json", active)
+    (directory / "setup.sh").write_text(setup_script(config))
+    (directory / "setup.sh").chmod(0o755)
+    (directory / "style.css").write_text(selected_style(config))
 
 
 def verify_directory(config, directory):
@@ -1698,10 +1825,11 @@ def verify_https(config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("inspect", "archive-discover", "validate", "updates", "open-prs", "publish",
+    parser.add_argument("operation", choices=("inspect", "archive-discover", "validate", "pr-validate", "updates", "open-prs", "publish",
                                             "consumer", "current", "verify-https", "verify-directory", "published-versions"))
     parser.add_argument("path", nargs="?")
     parser.add_argument("--build", action="store_true")
+    parser.add_argument("--base", help="Immutable base commit for operation-specific PR validation")
     parser.add_argument("--destination")
     parser.add_argument("--asset-patterns", default="[]")
     parser.add_argument("--asset")
@@ -1719,6 +1847,8 @@ def main():
         print(json.dumps({"srcinfo": inspect(Path(args.path))}))
     elif args.operation == "validate":
         validate(args.build, args.missing_published)
+    elif args.operation == "pr-validate":
+        pr_validate(args.base)
     elif args.operation == "updates":
         updates()
     elif args.operation == "open-prs":

@@ -141,14 +141,45 @@ deployment has no predecessor. CI rollback artifacts expire after 30 days.
 
 
 <!-- caur:archive-maintenance:start -->
+## Template 2.1.0 maintenance requests
+
+This guidance supersedes older local-only add/remove and migration instructions.
+Start maintenance on a clean configured default branch. caur fetches and safely
+fast-forwards it, then prepares confirmed changes in a separate worktree, commits
+intended files, pushes without force and creates a PR. The primary checkout remains
+on main; pending requests are not accepted state. Dirty/divergent work and
+overlapping pending PRs are refused, never stashed or reset automatically.
+Local operations use authenticated `gh`, not a downloaded Actions secret.
+
+Interactive purge asks only Continue. Scripted purge still requires
+`--purge --yes --confirm-purge NAME`. After merge and successful publication, purge
+removes all live binaries/signatures, pacman entries and website listings.
+Installed copies and old GitHub Actions artifacts are unchanged. Without purge,
+updates/catalog visibility stop but live binaries remain indexed.
+
+PR CI checks configuration, generated catalog and public-key consistency.
+Add/update builds only affected packages; disable/purge uses selection tests with
+no builds. Automation/build-workflow changes may affect every enabled package.
+Production signing, deployment and consumer verification remain separate.
+Review the PR and checks, then merge; no mandatory duplicate local build.
+
+`request-ci-2.1.0` migrates known 2.0.0 automation and validation workflow baselines.
+Known 1.0.0/1.1.0 paths include their archive/network migrations first.
+Modified executable/workflow variants block migration. Failed request worktrees
+are retained with recovery details; never reset unrelated work. A merged main
+commit is accepted configuration, but a failed deployment leaves the live
+repository behind it. `upgrade --pages-url HTTPS_URL` also creates a PR when the
+template is already current; it does not change DNS or GitHub settings.
+
 ## Template 1.1.0 maintenance
 
 This section supersedes older template-specific upgrade/archive instructions
 elsewhere in this document. caur preserves all text outside these markers.
 Documentation differences do not block upgrades. The executable automation
 baseline, clean-working-tree and file-safety checks still apply.
-`caur upgrade` proposes migration `archive-assets-1.1.0` on a dedicated branch,
-validates it and opens a PR; review and merge before archive onboarding.
+Archive onboarding was introduced by `archive-assets-1.1.0`. Current upgrades
+include subsequent network/CI migrations in the same isolated PR; review and
+merge before archive onboarding.
 
 ## Template 2.0.0 build networking
 
@@ -188,9 +219,10 @@ share the container's active network. Do not treat untrusted recipes as safe.
 Build progress reports each policy. Offline failures suggest enabling the
 affected stage only when downloads are intentional; caur never retries online.
 
-`caur upgrade` proposes migration `build-network-2.0.0` from supported,
+`caur upgrade` includes migration `build-network-2.0.0` from supported,
 fingerprinted 1.1.0 automation. From the supported 1.0.0 baseline it applies
-`archive-assets-1.1.0` then `build-network-2.0.0` in one reviewed PR.
+`archive-assets-1.1.0` then `build-network-2.0.0`, followed by
+`request-ci-2.1.0`, in one reviewed PR.
 The confirmation and PR explicitly disclose the changed default.
 Executable edits block migration; preserve and reconcile them first. Updating
 the CLI alone does not update a managed repository's stored automation.
