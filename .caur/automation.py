@@ -336,7 +336,7 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
@@ -379,7 +379,7 @@ def load():
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
         entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge", "build"), (1, 2, 3))
-        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0"):
+        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1"):
             fail("package schema 3 requires template 2.0.0; run caur upgrade")
         if "build" in entry and entry["schema_version"] != 3:
             fail("build settings require package schema 3 and template 2.0.0")
@@ -393,7 +393,7 @@ def load():
         if entry["schema_version"] != 3 and (entry["schema_version"] == 2) != ("release_archive" in source):
             fail("package schema 2 requires release_archive; checkout imports use schema 1")
         if "release_archive" in source:
-            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0"):
+            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1"):
                 fail("release-archive packages require template 1.1.0; run caur upgrade")
             archive_policy(source["release_archive"])
         slug(source["repository"])
