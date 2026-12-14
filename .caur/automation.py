@@ -336,7 +336,7 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
