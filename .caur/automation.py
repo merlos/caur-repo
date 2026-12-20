@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""caur template 2.3.0 automation. Only this file and templates are generated.
+"""caur template 2.5.0 automation. Only this file and templates are generated.
 
 Untrusted package shell code runs exclusively in disposable Arch containers.
 Signing never invokes PKGBUILD code. Secrets are never passed to containers.
@@ -336,7 +336,7 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
@@ -379,7 +379,7 @@ def load():
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
         entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge", "build"), (1, 2, 3))
-        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1"):
+        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0"):
             fail("package schema 3 requires template 2.0.0; run caur upgrade")
         if "build" in entry and entry["schema_version"] != 3:
             fail("build settings require package schema 3 and template 2.0.0")
@@ -393,7 +393,7 @@ def load():
         if entry["schema_version"] != 3 and (entry["schema_version"] == 2) != ("release_archive" in source):
             fail("package schema 2 requires release_archive; checkout imports use schema 1")
         if "release_archive" in source:
-            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1"):
+            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0"):
                 fail("release-archive packages require template 1.1.0; run caur upgrade")
             archive_policy(source["release_archive"])
         slug(source["repository"])
@@ -1377,7 +1377,7 @@ def updates():
     output.mkdir(parents=True, exist_ok=True)
     previous = manifest(config, optional=True)
     plans = []
-    errors = []
+    failures = []
     for entry in packages:
         if not entry["enabled"] or (selected and selected != entry["name"]):
             continue
@@ -1423,28 +1423,56 @@ def updates():
                           "release": release["html_url"], "source": source})
             print(f'{entry["name"]}: prepared {old} → {new}; checksums, metadata and clean build passed')
         except Exception as error:
-            errors.append(f'{entry["name"]}, source https://github.com/{source}, update stage: {error}')
+            message = safe_diagnostic(str(error))[-6000:]
+            failures.append({"phase": "prepare", "package": entry["name"],
+                             "source": source, "message": message})
+            print(f'{entry["name"]}: update preparation failed: {message}', file=sys.stderr)
     write_json(output / "plans.json", plans)
-    if errors:
-        fail("Update preparation failed (not a no-op):\n" + "\n".join(errors))
+    write_failures(output / "failures.json", failures)
+    if failures:
+        print(f"Recorded {len(failures)} package update failure(s); valid updates will still proceed to review PRs",
+              file=sys.stderr)
 
 
-def open_prs():
-    config, packages = load()
-    target = github_identity(config)
-    token = os.environ.get("GH_TOKEN", "")
-    if not token.startswith("github_pat_"):
-        fail("missing repository-scoped fine-grained update PAT")
+def validated_failures(path):
+    value = read_json(path)
+    exact(value, ("schema_version", "failures"))
+    if value["schema_version"] != 1 or not isinstance(value["failures"], list):
+        fail("invalid update failure artifact")
+    seen = set()
+    for item in value["failures"]:
+        exact(item, ("phase", "package", "source", "message"))
+        if item["phase"] not in ("prepare", "pull-request"):
+            fail("invalid update failure phase")
+        if not isinstance(item["package"], str) or not NAME.fullmatch(item["package"]):
+            fail("invalid update failure package")
+        slug(item["source"])
+        if (item["phase"], item["package"]) in seen:
+            fail("duplicate update failure record")
+        seen.add((item["phase"], item["package"]))
+        if (not isinstance(item["message"], str) or not item["message"] or
+                item["message"] != safe_diagnostic(item["message"]) or len(item["message"].encode()) > 65536):
+            fail("invalid update failure message")
+    return value["failures"]
+
+
+def write_failures(path, failures):
+    write_json(path, {"schema_version": 1, "failures": failures})
+
+
+def validated_update_plans(packages):
     package_map = {entry["name"]: entry for entry in packages}
     plans = read_json(WORK / "updates/plans.json")
     if not isinstance(plans, list):
         fail("invalid update plans")
-    run(["git", "config", "user.name", "caur update automation"])
-    run(["git", "config", "user.email", "caur@users.noreply.github.com"])
-    base = config["github"]["default_branch"]
+    seen = set()
+    validated = []
     for plan in plans:
         exact(plan, ("name", "old", "new", "release", "source"))
         name = plan["name"]
+        if name in seen:
+            fail("duplicate prepared update package")
+        seen.add(name)
         if name not in package_map or not package_map[name]["enabled"]:
             fail("prepared update names an unknown or disabled package")
         entry = package_map[name]
@@ -1454,38 +1482,100 @@ def open_prs():
         release_url = f'https://github.com/{plan["source"]}/releases/'
         if not isinstance(plan["release"], str) or not plan["release"].startswith(release_url):
             fail("invalid release URL")
-        digest = hashlib.sha256(new.encode()).hexdigest()[:16]
-        branch = f"caur/update/{name}/{digest}"
-        run(["git", "switch", "--detach", os.environ.get("GITHUB_SHA", "HEAD")])
-        run(["git", "switch", "-C", branch])
         prepared = WORK / "updates" / name
-        # Never run code from the preparation artifact while the PAT is available.
         info = srcinfo(regular(prepared / ".SRCINFO").read_text())
         subset(regular(prepared / "PKGBUILD").read_text(), info)
         if info["name"] != name or info["version"] != new or info["pkgrel"] != "1":
             fail("prepared update metadata mismatch")
-        for filename in ("PKGBUILD", ".SRCINFO"):
-            shutil.copyfile(regular(prepared / filename), entry["_path"] / filename)
-        run(["git", "add", "--", str(entry["_path"] / "PKGBUILD"), str(entry["_path"] / ".SRCINFO")])
-        run(["git", "commit", "-m", f"Update {name} to {new}"])
-        # Askpass reads the inherited token; it never puts the token in an argv or remote URL.
-        with tempfile.TemporaryDirectory(prefix="caur-askpass-") as temp:
-            helper = Path(temp) / "askpass"
-            helper.write_text('#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" x-access-token;; *) printf "%s\\n" "$GH_TOKEN";; esac\n')
-            helper.chmod(0o700)
-            env = dict(os.environ, GIT_ASKPASS=str(helper), GIT_TERMINAL_PROMPT="0")
-            existing = gh_api(f"repos/{target}/git/ref/heads/{urllib.parse.quote(branch, safe='')}") if remote_branch_exists(target, branch) else None
-            lease = f'--force-with-lease=refs/heads/{branch}:{existing["object"]["sha"]}' if existing else f"--force-with-lease=refs/heads/{branch}:"
-            run(["git", "-c", "credential.helper=", "push", lease, f"https://github.com/{target}.git",
-                 f"HEAD:refs/heads/{branch}"], env=env, secret=True)
-        title = f"Update {name}: {plan['old']} → {new}"
-        body = f"Upstream release: {plan['release']}\n\nLiteral pkgver updated and pkgrel reset to 1. Source integrity checks refreshed; .SRCINFO regenerated; clean offline Arch x86_64 build and metadata validation passed. Publication occurs only after review and merge. No signing credentials were available to preparation."
-        existing = json.loads(run(["gh", "pr", "list", "--repo", target, "--head", branch, "--state", "open", "--json", "number"]))
-        if existing:
-            run(["gh", "pr", "edit", str(existing[0]["number"]), "--repo", target, "--title", title, "--body", body], secret=True)
-        else:
-            run(["gh", "pr", "create", "--repo", target, "--head", branch, "--base", base, "--title", title, "--body", body], secret=True)
-        print(f"Opened/refreshed {target} pull request for {name} {new}")
+        validated.append((plan, entry, new, prepared))
+    return validated
+
+
+def open_prs():
+    config, packages = load()
+    target = github_identity(config)
+    token = os.environ.get("GH_TOKEN", "")
+    if not token.startswith("github_pat_"):
+        fail("missing repository-scoped fine-grained update PAT")
+    failures_path = WORK / "updates/failures.json"
+    failures = validated_failures(failures_path)
+    plans = validated_update_plans(packages)
+    run(["git", "config", "user.name", "caur update automation"])
+    run(["git", "config", "user.email", "caur@users.noreply.github.com"])
+    base = config["github"]["default_branch"]
+    base_commit = os.environ.get("GITHUB_SHA") or run(["git", "rev-parse", "HEAD"]).strip()
+    if not SHA.fullmatch(base_commit):
+        fail("invalid immutable update base commit")
+    for plan, entry, new, prepared in plans:
+        name = plan["name"]
+        digest = hashlib.sha256(new.encode()).hexdigest()[:16]
+        branch = f"caur/update/{name}/{digest}"
+        try:
+            run(["git", "switch", "--detach", base_commit])
+            run(["git", "switch", "-C", branch])
+            # Never run code from the preparation artifact while the PAT is available.
+            for filename in ("PKGBUILD", ".SRCINFO"):
+                shutil.copyfile(regular(prepared / filename), entry["_path"] / filename)
+            run(["git", "add", "--", str(entry["_path"] / "PKGBUILD"), str(entry["_path"] / ".SRCINFO")])
+            run(["git", "commit", "-m", f"Update {name} to {new}"])
+            # Askpass reads the inherited token; it never puts the token in an argv or remote URL.
+            with tempfile.TemporaryDirectory(prefix="caur-askpass-") as temp:
+                helper = Path(temp) / "askpass"
+                helper.write_text('#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" x-access-token;; *) printf "%s\\n" "$GH_TOKEN";; esac\n')
+                helper.chmod(0o700)
+                env = dict(os.environ, GIT_ASKPASS=str(helper), GIT_TERMINAL_PROMPT="0")
+                existing = gh_api(f"repos/{target}/git/ref/heads/{urllib.parse.quote(branch, safe='')}") if remote_branch_exists(target, branch) else None
+                lease = f'--force-with-lease=refs/heads/{branch}:{existing["object"]["sha"]}' if existing else f"--force-with-lease=refs/heads/{branch}:"
+                run(["git", "-c", "credential.helper=", "push", lease, f"https://github.com/{target}.git",
+                    f"HEAD:refs/heads/{branch}"], env=env, secret=True)
+            title = f"Update {name}: {plan['old']} → {new}"
+            body = f"Upstream release: {plan['release']}\n\nLiteral pkgver updated and pkgrel reset to 1. Source integrity checks refreshed; .SRCINFO regenerated; clean offline Arch x86_64 build and metadata validation passed. Publication occurs only after review and merge. No signing credentials were available to preparation."
+            existing = json.loads(run(["gh", "pr", "list", "--repo", target, "--head", branch, "--state", "open", "--json", "number"]))
+            if existing:
+                run(["gh", "pr", "edit", str(existing[0]["number"]), "--repo", target, "--title", title, "--body", body], secret=True)
+            else:
+                run(["gh", "pr", "create", "--repo", target, "--head", branch, "--base", base, "--title", title, "--body", body], secret=True)
+            print(f"Opened/refreshed {target} pull request for {name} {new}")
+        except Exception as error:
+            message = safe_diagnostic(str(error))[-6000:]
+            failures.append({"phase": "pull-request", "package": name,
+                             "source": plan["source"], "message": message})
+            write_failures(failures_path, failures)
+            print(f"{name}: pull-request operation failed: {message}", file=sys.stderr)
+            # Restore only the two paths this iteration may have changed so the
+            # next independent update starts from the immutable workflow commit.
+            try:
+                run(["git", "restore", "--source", base_commit,
+                     "--staged", "--worktree", "--", str(entry["_path"] / "PKGBUILD"),
+                     str(entry["_path"] / ".SRCINFO")])
+            except Exception as cleanup_error:
+                print(f"{name}: cleanup failed; later update attempts will still run: "
+                      f"{safe_diagnostic(str(cleanup_error))[-6000:]}", file=sys.stderr)
+    run(["git", "switch", "--detach", base_commit])
+    write_failures(failures_path, failures)
+
+
+def workflow_escape(message):
+    return message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def update_status():
+    _, packages = load()
+    plans = validated_update_plans(packages)
+    failures = validated_failures(WORK / "updates/failures.json")
+    summary = ["## caur update check", "", f"Prepared updates: {len(plans)}", f"Failures: {len(failures)}"]
+    if failures:
+        summary.extend(["", "| Package | Phase | Failure |", "| --- | --- | --- |"])
+        for item in failures:
+            message = item["message"].replace("|", "\\|").replace("\n", " ")
+            summary.append(f'| `{item["package"]}` | {item["phase"]} | {message} |')
+            print(f'::error title=caur {item["phase"]} failed::{workflow_escape(item["package"] + ": " + item["message"])}')
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+            output.write("\n".join(summary) + "\n")
+    print(f"Update check prepared {len(plans)} update(s) and recorded {len(failures)} failure(s)")
+    if failures:
+        fail("one or more package updates failed; successful update PRs were still processed")
 
 
 def remote_branch_exists(target, branch):
@@ -1861,7 +1951,7 @@ def verify_https(config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("inspect", "archive-discover", "validate", "pr-validate", "updates", "open-prs", "publish",
+    parser.add_argument("operation", choices=("inspect", "archive-discover", "validate", "pr-validate", "updates", "open-prs", "update-status", "publish",
                                             "consumer", "current", "verify-https", "verify-directory", "published-versions"))
     parser.add_argument("path", nargs="?")
     parser.add_argument("--build", action="store_true")
@@ -1889,6 +1979,8 @@ def main():
         updates()
     elif args.operation == "open-prs":
         open_prs()
+    elif args.operation == "update-status":
+        update_status()
     elif args.operation == "publish":
         publish()
     else:
