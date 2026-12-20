@@ -1,6 +1,6 @@
 pkgbase = caur
 	pkgdesc = Manage signed custom Arch Linux package repositories on GitHub Pages
-	pkgver = 0.2.2
+	pkgver = 0.3.0
 	pkgrel = 1
 	url = https://github.com/merlos/caur
 	arch = x86_64
@@ -18,7 +18,7 @@ pkgbase = caur
 	depends = base-devel
 	depends = devtools
 	options = !debug
-	source = https://github.com/merlos/caur/releases/download/v0.2.2/caur-0.2.2.tar.gz
-	sha256sums = 0699975afc631ecef0f07030aeed564d5e6a5ea84be3f121e68c2a36ef743d34
+	source = https://github.com/merlos/caur/releases/download/v0.3.0/caur-0.3.0.tar.gz
+	sha256sums = c94c31ff1db0bcdf1ca046f1113fcf9f3bdec10fd856577533fcede801f79ed6
 
 pkgname = caur
