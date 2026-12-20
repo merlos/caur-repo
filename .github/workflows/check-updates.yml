@@ -54,3 +54,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.CAUR_UPDATE_TOKEN }}
         run: python3 .caur/automation.py open-prs
+      - name: Report package failures after processing valid updates
+        if: always()
+        run: python3 .caur/automation.py update-status
