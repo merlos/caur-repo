@@ -5,6 +5,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  CAUR_PROGRESS: '1'
+  CAUR_VERBOSE: '1'
 concurrency:
   group: caur-pages-publication
   cancel-in-progress: false

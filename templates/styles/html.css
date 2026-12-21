@@ -9,4 +9,9 @@
 .package-card > header { display: flex; justify-content: space-between; gap: 1rem; }
 .package-version span { display: block; }
 footer .identity { margin-top: 2rem; border-top: 1px solid; }
+.binary-inventory { margin-top: 1rem; }
+.binary-inventory .table { overflow-x: auto; }
+.binary-inventory table { border-collapse: collapse; width: 100%; }
+.binary-inventory th, .binary-inventory td { border: 1px solid; padding: .5rem; text-align: left; }
+.binary-inventory summary { cursor: pointer; }
 @media (max-width: 38rem) { .command, .package-card > header { display: block; } }
