@@ -22,7 +22,7 @@
 <button id="manual-tab" type="button" role="tab" aria-selected="false" aria-controls="manual-setup" tabindex="-1">Manual setup</button>
 </div>
 <section class="setup-panel quick-start" id="quick-setup" role="tabpanel" aria-labelledby="quick-tab"><h3>Quick setup</h3>
-<div class="warning" role="note"><strong>Warning:</strong> Download and review administrative scripts before running them. The direct command is convenient, but reviewing the script first is safer. <a href="#review-steps" class="review-toggle" aria-controls="review-steps" aria-expanded="false">Steps to review</a>
+<div class="warning" role="note"><strong>Warning:</strong> Download and review the <code>setup.sh</code> script before running it. The direct command is convenient, but reviewing the script first is safer. <a href="#review-steps" class="review-toggle" aria-controls="review-steps" aria-expanded="false">Steps to review</a>
 <div id="review-steps" class="review-steps" tabindex="-1"><h4>Recommended: download and review first</h4><pre><code># Download the script
 curl --fail --silent --show-error --location \
   --output caur-setup.sh \
@@ -36,7 +36,7 @@ bash caur-setup.sh</code></pre>
 <p>Or you can <a href="#manual-setup" data-tab-target="manual-tab">complete the steps manually</a>.</p></div></div>
 <p>The quick setup script previews every action, asks for confirmation through the terminal, logs every step, and prints a final summary.</p>
 <h4>Direct command</h4><div class="command"><pre><code id="direct-command">curl --fail --silent --show-error --location https://www.merlos.org/caur-repo/setup.sh | bash</code></pre><button type="button" class="copy" data-copy-source="direct-command" hidden>Copy<span class="copy-status" aria-live="polite"></span></button></div>
-<p><a class="button" href="setup.sh">Review setup.sh</a></p></section>
+<p><a href="setup.sh">Review setup.sh</a></p></section>
 <section class="setup-panel manual" id="manual-setup" role="tabpanel" aria-labelledby="manual-tab"><h3>Manual setup</h3><pre>Only x86_64 is supported. Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
 
 Expected fingerprint: `7B3B5A9276002717DCCD9FE4C49B656B59821BCF`
@@ -77,7 +77,7 @@ sudo pacman -S &lt;package-name&gt;
 
 After this setup, `yay` and `paru` use the same binary repository through pacman. Never disable signature verification.
 </pre></section></section>
-<section class="card packages" aria-labelledby="packages"><h2 id="packages">Published packages</h2><p>No packages published yet. Package definitions are not the published catalog.</p><p><a href="packages.json">Machine-readable catalog</a></p></section>
+<section class="card packages" aria-labelledby="packages"><h2 id="packages">Published packages</h2><p>No packages published yet. Package definitions are not the published catalog.</p><p><a href="packages.json">Machine-readable catalog</a></p><details class="binary-inventory"><summary>Browse published binaries — 0 binaries, 0 B</summary><p>No package binaries are currently stored.</p></details></section>
 <section class="card troubleshooting" aria-labelledby="troubleshooting"><h2 id="troubleshooting">Troubleshooting</h2>
 <ul>
 <li><strong>Unknown key:</strong> download the public key and independently compare its full fingerprint before importing and locally signing it.</li>

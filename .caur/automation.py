@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""caur template 2.5.0 automation. Only this file and templates are generated.
+"""caur template 2.6.0 automation. Only this file and templates are generated.
 
 Untrusted package shell code runs exclusively in disposable Arch containers.
 Signing never invokes PKGBUILD code. Secrets are never passed to containers.
@@ -63,8 +63,8 @@ def progress(message):
         print(f"  {safe_diagnostic(message)}", file=sys.stderr, flush=True)
 
 
-def streamed_run(args, *, cwd=None, env=None, input=None):
-    """Stream only explicitly allowed, non-secret Docker operations.
+def streamed_run(args, *, cwd=None, env=None, input=None, stream_stdout=True):
+    """Stream explicitly allowed, non-secret subprocess diagnostics.
 
     Drain both pipes concurrently, preserve stdout for metadata callers, bound
     diagnostic buffers, and retain the existing 30-minute timeout.
@@ -93,7 +93,8 @@ def streamed_run(args, *, cwd=None, env=None, input=None):
                         if not data:
                             selector.unregister(pipe)
                             if buffers[pipe] and pipe not in discarded:
-                                progress(buffers[pipe].decode("utf-8", errors="replace"))
+                                if pipe is not process.stdout or stream_stdout:
+                                    progress(buffers[pipe].decode("utf-8", errors="replace"))
                             continue
                         if pipe is process.stdout:
                             stdout.extend(data)
@@ -104,7 +105,8 @@ def streamed_run(args, *, cwd=None, env=None, input=None):
                         for byte in data:
                             if byte in (10, 13):
                                 if buffers[pipe] and pipe not in discarded:
-                                    progress(buffers[pipe].decode("utf-8", errors="replace"))
+                                    if pipe is not process.stdout or stream_stdout:
+                                        progress(buffers[pipe].decode("utf-8", errors="replace"))
                                 buffers[pipe].clear()
                                 discarded.discard(pipe)
                             elif pipe not in discarded:
@@ -126,10 +128,14 @@ def streamed_run(args, *, cwd=None, env=None, input=None):
 
 def run(args, *, cwd=None, env=None, input=None, secret=False):
     try:
-        if (not secret and input is None and str(args[0]) == "docker"
+        program = Path(str(args[0])).name
+        if (not secret and input is None and program in ("docker", "git")
                 and os.environ.get("CAUR_PROGRESS") == "1"
                 and os.environ.get("CAUR_VERBOSE") == "1"):
-            result = streamed_run(args, cwd=cwd, env=env, input=input)
+            # Git stdout is frequently machine-readable. Its sanitized stderr
+            # remains useful, while Docker's isolated build output may be shown.
+            result = streamed_run(args, cwd=cwd, env=env, input=input,
+                                  stream_stdout=program == "docker")
         else:
             result = subprocess.run([str(a) for a in args], cwd=cwd, env=env, input=input,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -336,7 +342,7 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
@@ -379,7 +385,7 @@ def load():
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
         entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge", "build"), (1, 2, 3))
-        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0"):
+        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0"):
             fail("package schema 3 requires template 2.0.0; run caur upgrade")
         if "build" in entry and entry["schema_version"] != 3:
             fail("build settings require package schema 3 and template 2.0.0")
@@ -393,7 +399,7 @@ def load():
         if entry["schema_version"] != 3 and (entry["schema_version"] == 2) != ("release_archive" in source):
             fail("package schema 2 requires release_archive; checkout imports use schema 1")
         if "release_archive" in source:
-            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0"):
+            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0"):
                 fail("release-archive packages require template 1.1.0; run caur upgrade")
             archive_policy(source["release_archive"])
         slug(source["repository"])
@@ -1110,8 +1116,11 @@ def check_docs(config, packages):
 
 
 def validate(do_build, only_missing=False):
+    progress("Loading repository and package configuration...")
     config, packages = load()
+    progress("Validating generated documentation and workflow security...")
     check_docs(config, packages)
+    progress("Verifying the committed public signing key and fingerprint...")
     with keyring(config):
         pass
     output = WORK / "build"
@@ -1121,6 +1130,7 @@ def validate(do_build, only_missing=False):
     for entry in packages:
         # Disabled definitions remain reviewed but do not build or update.
         if entry["enabled"]:
+            progress(f'Validating enabled package {entry["name"]}...')
             if do_build:
                 already_published = any(p["name"] == entry["name"] and p["version"] == entry["_info"]["full_version"]
                                         for p in (previous or {}).get("packages", []))
@@ -1137,6 +1147,7 @@ def validate(do_build, only_missing=False):
                     fail(f'{entry["name"]}: stale .SRCINFO')
     if do_build:
         # Exercise repo-add and site assembly without exposing signing material.
+        progress("Testing repository database and catalog assembly without signing...")
         with tempfile.TemporaryDirectory(prefix="caur-validate-db-") as temp:
             directory = Path(temp)
             for artifact in output.glob("*.pkg.tar.zst"):
@@ -1193,7 +1204,8 @@ def check_definition_site(config):
                 .replace("{{pages_url}}", escape(config["github"]["pages_url"]))
                 .replace("{{fingerprint}}", escape(config["signing"]["fingerprint"]))
                 .replace("{{setup}}", "<pre>" + escape(installation(config)) + "</pre>")
-                .replace("{{catalog}}", "<p>No packages published yet. Package definitions are not the published catalog.</p>"))
+                .replace("{{catalog}}", "<p>No packages published yet. Package definitions are not the published catalog.</p>")
+                .replace("{{binary_inventory}}", '<details class="binary-inventory"><summary>Browse published binaries — 0 binaries, 0 B</summary><p>No package binaries are currently stored.</p></details>'))
     if regular("site/index.html").read_text() != expected:
         fail("generated definition website is stale")
     if json.loads(regular("site/packages.json").read_text()) != []:
@@ -1205,12 +1217,16 @@ def check_definition_site(config):
 
 
 def pr_validate(base):
+    progress("Loading pull-request configuration and package definitions...")
     config, packages = load()
+    progress("Validating generated documentation, workflows, and catalog preview...")
     check_docs(config, packages)
     check_definition_site(config)
+    progress("Verifying the committed public signing key and fingerprint...")
     with keyring(config):
         pass  # Public-key fingerprint/expiry check only; no signing credentials.
     selected, old = pr_plan(base, packages)
+    progress(f"Git diff selected {len(selected)} enabled package build(s).")
     # Exercise the exact production purge filter for multiple versions without
     # downloads, Docker, version comparisons, signing or deployment.
     records = [{"name": name, "version": version}
@@ -1232,6 +1248,7 @@ def pr_validate(base):
     for entry in selected:
         # build() verifies sources, compares regenerated .SRCINFO and inspects
         # returned package name/version/architecture. Never execute recipes here.
+        progress(f'Building affected package {entry["name"]} in isolation...')
         build(entry, output)
     write_json(output / "build-state.json",
                {"schema_version": 1, "packages": [p["name"] for p in selected]})
@@ -1368,13 +1385,16 @@ def manifest(config, *, optional=False):
 
 
 def updates():
+    progress("Loading update policy and validating repository configuration...")
     config, packages = load()
+    progress("Verifying GitHub repository identity and default branch...")
     github_identity(config)
     selected = os.environ.get("CAUR_SELECTED_PACKAGE", "")
     if selected and not any(p["name"] == selected and p["enabled"] for p in packages):
         fail(f"unknown or disabled selected package {selected!r}")
     output = WORK / "updates"
     output.mkdir(parents=True, exist_ok=True)
+    progress("Fetching and verifying the currently published manifest when available...")
     previous = manifest(config, optional=True)
     plans = []
     failures = []
@@ -1383,11 +1403,13 @@ def updates():
             continue
         source = entry["source"]["repository"]
         try:
+            progress(f'Checking {entry["name"]}: validating public upstream {source}...')
             if gh_api(f"repos/{source}").get("private") is not False:
                 fail("upstream package-definition repository must remain public")
             releases = []
             page = 1
             while True:
+                progress(f'Checking {entry["name"]}: loading GitHub Releases page {page}...')
                 batch = gh_api(f"repos/{source}/releases?per_page=100&page={page}")
                 if not isinstance(batch, list):
                     fail("malformed release API response")
@@ -1402,6 +1424,7 @@ def updates():
                 print(f'{entry["name"]}: no eligible newer release')
                 continue
             new, release = candidate
+            progress(f'Preparing {entry["name"]}: {entry["_info"]["version"]} → {new}...')
             if "release_archive" in entry["source"]:
                 require_update_archive(source, release, entry["source"]["release_archive"],
                                        entry["source"]["pkgbuild_path"])
@@ -1414,6 +1437,7 @@ def updates():
             if count != 1:
                 fail("ambiguous pkgrel assignment")
             (entry["_path"] / "PKGBUILD").write_text(text)
+            progress(f'Building and validating updated package {entry["name"]} in isolation...')
             build(entry, WORK / "update-build", update=True)
             destination = output / entry["name"]
             destination.mkdir()
@@ -1427,6 +1451,7 @@ def updates():
             failures.append({"phase": "prepare", "package": entry["name"],
                              "source": source, "message": message})
             print(f'{entry["name"]}: update preparation failed: {message}', file=sys.stderr)
+    progress("Writing validated update plans and sanitized failure records...")
     write_json(output / "plans.json", plans)
     write_failures(output / "failures.json", failures)
     if failures:
@@ -1491,13 +1516,46 @@ def validated_update_plans(packages):
     return validated
 
 
+def update_pr_body(plan, new):
+    return f"""## Version update
+
+| | Version |
+| --- | --- |
+| Previous | `{plan['old']}` |
+| Proposed | `{new}` |
+
+**Upstream release:** {plan['release']}
+
+## Changes
+
+- Updated the literal `pkgver`.
+- Reset the literal `pkgrel` to `1`.
+- Refreshed source integrity checks.
+- Regenerated `.SRCINFO`.
+
+## Validation
+
+- Metadata validation passed.
+- A clean isolated Arch x86_64 build passed.
+
+## Review and publication
+
+- Review this diff and the required PR checks before merging.
+- Publication occurs separately only after review and merge.
+- Update preparation had no signing credentials.
+"""
+
+
 def open_prs():
+    progress("Loading prepared updates and validating repository configuration...")
     config, packages = load()
+    progress("Verifying GitHub repository identity and update credentials...")
     target = github_identity(config)
     token = os.environ.get("GH_TOKEN", "")
     if not token.startswith("github_pat_"):
         fail("missing repository-scoped fine-grained update PAT")
     failures_path = WORK / "updates/failures.json"
+    progress("Validating the complete update artifact before using write credentials...")
     failures = validated_failures(failures_path)
     plans = validated_update_plans(packages)
     run(["git", "config", "user.name", "caur update automation"])
@@ -1511,6 +1569,7 @@ def open_prs():
         digest = hashlib.sha256(new.encode()).hexdigest()[:16]
         branch = f"caur/update/{name}/{digest}"
         try:
+            progress(f"Preparing review branch for {name} {plan['old']} → {new}...")
             run(["git", "switch", "--detach", base_commit])
             run(["git", "switch", "-C", branch])
             # Never run code from the preparation artifact while the PAT is available.
@@ -1526,11 +1585,13 @@ def open_prs():
                 env = dict(os.environ, GIT_ASKPASS=str(helper), GIT_TERMINAL_PROMPT="0")
                 existing = gh_api(f"repos/{target}/git/ref/heads/{urllib.parse.quote(branch, safe='')}") if remote_branch_exists(target, branch) else None
                 lease = f'--force-with-lease=refs/heads/{branch}:{existing["object"]["sha"]}' if existing else f"--force-with-lease=refs/heads/{branch}:"
+                progress(f"Pushing the protected update branch for {name}...")
                 run(["git", "-c", "credential.helper=", "push", lease, f"https://github.com/{target}.git",
                     f"HEAD:refs/heads/{branch}"], env=env, secret=True)
             title = f"Update {name}: {plan['old']} → {new}"
-            body = f"Upstream release: {plan['release']}\n\nLiteral pkgver updated and pkgrel reset to 1. Source integrity checks refreshed; .SRCINFO regenerated; clean offline Arch x86_64 build and metadata validation passed. Publication occurs only after review and merge. No signing credentials were available to preparation."
+            body = update_pr_body(plan, new)
             existing = json.loads(run(["gh", "pr", "list", "--repo", target, "--head", branch, "--state", "open", "--json", "number"]))
+            progress(f"{'Refreshing' if existing else 'Opening'} the reviewable pull request for {name}...")
             if existing:
                 run(["gh", "pr", "edit", str(existing[0]["number"]), "--repo", target, "--title", title, "--body", body], secret=True)
             else:
@@ -1551,6 +1612,7 @@ def open_prs():
             except Exception as cleanup_error:
                 print(f"{name}: cleanup failed; later update attempts will still run: "
                       f"{safe_diagnostic(str(cleanup_error))[-6000:]}", file=sys.stderr)
+    progress("Restoring the immutable workflow checkout and recording final status...")
     run(["git", "switch", "--detach", base_commit])
     write_failures(failures_path, failures)
 
@@ -1560,6 +1622,7 @@ def workflow_escape(message):
 
 
 def update_status():
+    progress("Summarizing prepared updates and package-scoped failures...")
     _, packages = load()
     plans = validated_update_plans(packages)
     failures = validated_failures(WORK / "updates/failures.json")
@@ -1727,6 +1790,16 @@ def retain(config, packages, records):
     return result
 
 
+def human_size(size):
+    if size < 1024:
+        return f"{size} B"
+    value = float(size)
+    for unit in ("KiB", "MiB", "GiB", "TiB"):
+        value /= 1024
+        if value < 1024 or unit == "TiB":
+            return f"{value:.1f} {unit}"
+
+
 def render_site(config, packages, directory, records):
     enabled = {entry["name"] for entry in packages if entry["enabled"]}
     active = [record for record in records if record["name"] in enabled]
@@ -1761,11 +1834,42 @@ def render_site(config, packages, directory, records):
             '</dl></details></article>')
     catalog = ('<div class="package-grid" aria-label="Verified published packages">' +
                "".join(cards) + "</div>") if cards else "<p>No enabled packages published yet.</p>"
+    binary_rows = []
+    binary_total = 0
+    for record in sorted(records, key=lambda p: (p["name"], p["version"])):
+        filename = safe_filename(record["artifact_filename"])
+        size = regular(directory / filename).stat().st_size
+        binary_total += size
+        published = datetime.datetime.fromisoformat(record["publication_time"])
+        if published.tzinfo is None:
+            fail("package publication time must include a timezone")
+        exact_time = html.escape(record["publication_time"], quote=True)
+        friendly_time = html.escape(published.astimezone(datetime.timezone.utc).strftime("%d %b %Y"))
+        escaped_filename = html.escape(filename, quote=True)
+        binary_rows.append(
+            f'<tr><th scope="row"><a href="{escaped_filename}">{escaped_filename}</a></th>'
+            f'<td><time datetime="{exact_time}" title="{exact_time}">{friendly_time}</time></td>'
+            f'<td data-bytes="{size}">{human_size(size)} <span class="exact-bytes">({size:,} bytes)</span></td></tr>')
+    binary_count = len(binary_rows)
+    noun = "binary" if binary_count == 1 else "binaries"
+    if binary_rows:
+        binary_inventory = (
+            '<details class="binary-inventory"><summary>Browse published binaries — '
+            f'{binary_count} {noun}, {human_size(binary_total)} ({binary_total:,} bytes)</summary>'
+            '<div class="table"><table><caption>Package binaries currently stored and distributed by this repository</caption>'
+            '<thead><tr><th scope="col">File</th><th scope="col">Published</th><th scope="col">Size</th></tr></thead>'
+            f'<tbody>{"".join(binary_rows)}</tbody>'
+            f'<tfoot><tr><th scope="row" colspan="2">Total package storage</th><td>{human_size(binary_total)} '
+            f'<span class="exact-bytes">({binary_total:,} bytes)</span></td></tr></tfoot></table></div></details>')
+    else:
+        binary_inventory = ('<details class="binary-inventory"><summary>Browse published binaries — 0 binaries, 0 B</summary>'
+                            '<p>No package binaries are currently stored.</p></details>')
     template = regular("templates/index.html.tmpl").read_text()
     substitutions = {"database": html.escape(config["repository"]["database_name"]),
                      "pages_url": html.escape(config["github"]["pages_url"], quote=True),
                      "fingerprint": config["signing"]["fingerprint"],
-                     "setup": markdown_html(installation(config)), "catalog": catalog}
+                     "setup": markdown_html(installation(config)), "catalog": catalog,
+                     "binary_inventory": binary_inventory}
     for key, value in substitutions.items():
         template = template.replace("{{" + key + "}}", value)
     (directory / "index.html").write_text(template)
@@ -1776,6 +1880,7 @@ def render_site(config, packages, directory, records):
 
 
 def verify_directory(config, directory):
+    progress(f"Verifying publication artifact structure and checksums in {Path(directory).name}...")
     directory = Path(directory)
     value = read_json(directory / "manifest.json")
     if value.get("fingerprint") != config["signing"]["fingerprint"] or value.get("database_name") != config["repository"]["database_name"]:
@@ -1788,6 +1893,7 @@ def verify_directory(config, directory):
         if checksum(directory / filename) != expected:
             fail(f"artifact checksum mismatch: {filename}")
     with keyring(config) as env:
+        progress("Verifying package metadata and detached signatures...")
         for record in value["packages"]:
             filename = safe_filename(record["artifact_filename"])
             info = archive_info(directory / filename)
@@ -1809,11 +1915,13 @@ def verify_directory(config, directory):
 
 
 def publish():
+    progress("Loading publication configuration and validating generated documentation...")
     config, packages = load()
     check_docs(config, packages)
     public, previous = WORK / "public", WORK / "previous"
     if public.exists() or previous.exists():
         fail("publication staging already exists; use a fresh runner to avoid unrelated-file overwrite")
+    progress("Fetching and verifying the previous publication for retention and rollback...")
     previous_manifest = fetch_previous(config, previous)
     public.mkdir(parents=True)
     package_map = {entry["name"]: entry for entry in packages}
@@ -1829,6 +1937,7 @@ def publish():
     # Inspect untrusted returned artifacts as regular files without sourcing package code.
     build_files = sorted((WORK / "build").glob("*.pkg.tar.zst"))
     for artifact in build_files:
+        progress(f"Inspecting unsigned build artifact {artifact.name}...")
         metadata = archive_info(artifact)
         entry = package_map.get(metadata["name"])
         if not entry or not entry["enabled"]:
@@ -1848,7 +1957,9 @@ def publish():
     for entry in packages:
         if entry["enabled"] and not any(r["name"] == entry["name"] and r["version"] == entry["_info"]["full_version"] for r in records):
             fail(f'missing build artifact for enabled package {entry["name"]}')
+    progress("Applying retention and package disable/purge policy...")
     kept = retain(config, packages, records)
+    progress("Importing protected signing material and signing new publication files...")
     with keyring(config, private=True) as env:
         for record in kept:
             filename = safe_filename(record["artifact_filename"])
@@ -1860,11 +1971,13 @@ def publish():
                 verify_signature(public / filename, env)
             else:
                 sign(public / filename, config, env)
+        progress("Generating and signing the pacman repository databases...")
         database(config, public)
         for kind in ("db", "files"):
             for suffix in (kind, kind + ".tar.gz"):
                 sign(public / f'{config["repository"]["database_name"]}.{suffix}', config, env)
     shutil.copyfile(regular(config["signing"]["public_key_file"]), public / "repository-signing-key.asc")
+    progress("Rendering the consumer catalog and setup files...")
     render_site(config, packages, public, kept)
     files = {regular(path).name: checksum(path) for path in sorted(public.iterdir())}
     write_json(public / "manifest.json", {
@@ -1872,6 +1985,7 @@ def publish():
         "fingerprint": config["signing"]["fingerprint"], "database_name": config["repository"]["database_name"],
         "publication_time": publication_time, "packages": kept, "files": files,
     })
+    progress("Performing final byte, metadata, and signature verification...")
     verify_directory(config, public)
     total = sum(regular(path).stat().st_size for path in public.iterdir())
     if total > config["retention"]["warning_budget_bytes"]:
@@ -1890,11 +2004,13 @@ def publish():
 
 def consumer(config, directory):
     """Test the documented trust model in a fresh Arch container, not the host keyring."""
+    progress("Verifying the assembled publication before consumer testing...")
     directory = Path(directory).resolve()
     verify_directory(config, directory)
     with tempfile.TemporaryDirectory(prefix="caur-consumer-") as temp:
         scratch = Path(temp) / "repo"
         copy_regular_tree(directory, scratch)
+        progress("Starting a fresh Arch consumer container...")
         with arch(scratch) as container:
             fingerprint = config["signing"]["fingerprint"]
             db = config["repository"]["database_name"]
@@ -1911,13 +2027,16 @@ rm /tmp/repository-signing-key.asc
 printf '\\n[{db}]\\nSigLevel = Required DatabaseRequired\\nServer = http://127.0.0.1:8765\\n' >> /etc/pacman.conf
 pacman -Syy --noconfirm
 """
+            progress("Initializing consumer trust and synchronizing the signed database...")
             exec_arch(container, script, user="root")
             # Query and install each currently enabled package, including archive signature enforcement.
             catalog = read_json(directory / "packages.json")
             names = sorted({p["name"] for p in catalog})
             if names:
+                progress(f"Installing {len(names)} enabled package(s) with required signatures...")
                 exec_arch(container, "pacman -S --noconfirm -- " + " ".join(shlex.quote(db + "/" + name) for name in names), user="root")
             # Negative check: removing the required database signature must fail a fresh sync.
+            progress("Confirming an unsigned repository database is rejected...")
             exec_arch(container, f"rm /work/{shlex.quote(db + '.db.sig')}", user="root")
             exec_arch(container, f"rm -f /var/lib/pacman/sync/{shlex.quote(db)}*; "
                       "if pacman -Syy --noconfirm; then echo 'unsigned database accepted' >&2; exit 1; fi", user="root")
@@ -1925,6 +2044,7 @@ pacman -Syy --noconfirm
 
 
 def current(config, required=False):
+    progress("Verifying this workflow commit is still the default-branch head...")
     target = github_identity(config)
     head = gh_api(f'repos/{target}/commits/{urllib.parse.quote(config["github"]["default_branch"], safe="")}')["sha"]
     sha = os.environ.get("GITHUB_SHA", run(["git", "rev-parse", "HEAD"]).strip())
@@ -1938,12 +2058,14 @@ def current(config, required=False):
 
 
 def verify_https(config):
+    progress("Fetching deployed HTTPS bytes with cache revalidation...")
     with tempfile.TemporaryDirectory(prefix="caur-https-") as temp:
         directory = Path(temp) / "published"
         value = fetch_previous(config, directory)
         if value is None:
             fail("deployed repository is missing")
         expected = os.environ.get("GITHUB_SHA")
+        progress("Comparing the deployed manifest with the expected workflow commit...")
         if expected and value.get("commit") != expected:
             fail("HTTPS repository does not correspond to the deployed commit; rollback required")
         print("Deployed HTTPS repository checksums and signatures verified.")

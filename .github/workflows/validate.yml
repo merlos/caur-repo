@@ -6,6 +6,9 @@ on:
     branches: ['main']
 permissions:
   contents: read
+env:
+  CAUR_PROGRESS: '1'
+  CAUR_VERBOSE: '1'
 jobs:
   validate:
     runs-on: ubuntu-24.04

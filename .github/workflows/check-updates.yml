@@ -10,6 +10,9 @@ on:
         default: ''
 permissions:
   contents: read
+env:
+  CAUR_PROGRESS: '1'
+  CAUR_VERBOSE: '1'
 concurrency:
   group: caur-updates
   cancel-in-progress: false
