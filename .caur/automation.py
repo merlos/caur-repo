@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""caur template 2.6.0 automation. Only this file and templates are generated.
+"""caur template 2.7.0 automation. Only this file and templates are generated.
 
 Untrusted package shell code runs exclusively in disposable Arch containers.
 Signing never invokes PKGBUILD code. Secrets are never passed to containers.
@@ -342,7 +342,7 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
@@ -385,7 +385,7 @@ def load():
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
         entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge", "build"), (1, 2, 3))
-        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0"):
+        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0"):
             fail("package schema 3 requires template 2.0.0; run caur upgrade")
         if "build" in entry and entry["schema_version"] != 3:
             fail("build settings require package schema 3 and template 2.0.0")
@@ -399,7 +399,7 @@ def load():
         if entry["schema_version"] != 3 and (entry["schema_version"] == 2) != ("release_archive" in source):
             fail("package schema 2 requires release_archive; checkout imports use schema 1")
         if "release_archive" in source:
-            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0"):
+            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0"):
                 fail("release-archive packages require template 1.1.0; run caur upgrade")
             archive_policy(source["release_archive"])
         slug(source["repository"])
@@ -1803,35 +1803,65 @@ def human_size(size):
 def render_site(config, packages, directory, records):
     enabled = {entry["name"] for entry in packages if entry["enabled"]}
     active = [record for record in records if record["name"] in enabled]
-    cards = []
-    for index, record in enumerate(sorted(active, key=lambda p: (p["name"], p["version"]))):
-        name = html.escape(record["name"])
+    def files(record):
         filename = html.escape(safe_filename(record["artifact_filename"]), quote=True)
         signature = html.escape(safe_filename(record["signature_filename"]), quote=True)
+        return ('<details class="package-details"><summary>Package files and verification</summary><dl>'
+                f'<div><dt>Package</dt><dd><a href="{filename}">{filename}</a></dd></div>'
+                f'<div><dt>Signature</dt><dd><a href="{signature}">{signature}</a></dd></div>'
+                f'<div><dt>SHA-256</dt><dd><code>{html.escape(record["checksum"])}</code></dd></div>'
+                '</dl></details>')
+
+    def published_time(record):
         published = datetime.datetime.fromisoformat(record["publication_time"])
         if published.tzinfo is None:
             fail("package publication time must include a timezone")
-        exact_time = html.escape(record["publication_time"], quote=True)
-        friendly_time = html.escape(published.astimezone(datetime.timezone.utc).strftime("%d %b %Y"))
-        command_id = f"package-command-{index}"
-        command = f"sudo pacman -S {name}"
+        exact = html.escape(record["publication_time"], quote=True)
+        friendly = html.escape(published.astimezone(datetime.timezone.utc).strftime("%d %b %Y"))
+        return f'<time datetime="{exact}" title="{exact}" data-relative>{friendly}</time>'
+
+    def command_block(command, command_id):
+        return (f'<div class="command package-command"><pre><code id="{command_id}">{html.escape(command)}</code></pre>'
+                f'<button type="button" class="copy" data-copy-source="{command_id}" hidden>Copy'
+                '<span class="copy-status" aria-live="polite"></span></button></div>')
+
+    by_name = {}
+    for record in active:
+        by_name.setdefault(record["name"], []).append(record)
+    cards = []
+    for index, (package_name, group) in enumerate(sorted(by_name.items())):
+        group.sort(key=functools.cmp_to_key(lambda a, b: compare(a["version"], b["version"])), reverse=True)
+        for left, right in zip(group, group[1:]):
+            if compare(left["version"], right["version"]) == 0:
+                fail(f"published versions of {package_name} compare equal: {left['version']} and {right['version']}")
+        record = group[0]
+        name = html.escape(package_name)
+        command = f'sudo pacman -S {config["repository"]["database_name"]}/{package_name}'
+        older = []
+        for number, old in enumerate(group[1:]):
+            filename = safe_filename(old["artifact_filename"])
+            url = config["github"]["pages_url"] + "/" + urllib.parse.quote(filename)
+            older.append(
+                f'<section class="older-version"><h4>Version {html.escape(old["version"])}</h4>'
+                f'<p>{html.escape(old["architecture"])} · Published {published_time(old)}</p>'
+                + command_block("sudo pacman -U " + shlex.quote(url), f"package-command-{index}-older-{number}")
+                + files(old) + '</section>')
+        history = ('<details class="older-versions"><summary>Older versions</summary>'
+                   '<p>Before installing an older version, verify the repository signing key and ensure '
+                   '<code>RemoteFileSigLevel = Required TrustedOnly</code> is effective in the '
+                   '<code>[options]</code> section of <code>/etc/pacman.conf</code>. This affects all remote '
+                   'package files. Stop if signature verification fails. Older versions are retained only '
+                   'temporarily and a later system upgrade may replace them.</p>' + ''.join(older) + '</details>') if older else ''
         cards.append(
             f'<article class="package-card"><header><div><h3>{name}</h3>'
             f'<p>{html.escape(record["description"])}</p></div>'
-            f'<p class="package-version"><span>Version {html.escape(record["version"])}</span> '
+            f'<p class="package-version"><span>Latest: {html.escape(record["version"])}</span> '
             f'<span>{html.escape(record["architecture"])}</span></p></header>'
-            f'<dl class="package-summary"><div><dt>Published</dt><dd><time datetime="{exact_time}" '
-            f'title="{exact_time}" data-relative>{friendly_time}</time></dd></div>'
+            f'<dl class="package-summary"><div><dt>Published</dt><dd>{published_time(record)}</dd></div>'
             f'<div><dt>Source</dt><dd><a href="https://github.com/{html.escape(slug(record["source_repository"]), quote=True)}">'
             f'{html.escape(record["source_repository"])}</a></dd></div></dl>'
-            f'<div class="command package-command"><pre><code id="{command_id}">{command}</code></pre>'
-            f'<button type="button" class="copy" data-copy-source="{command_id}" hidden>Copy'
-            f'<span class="copy-status" aria-live="polite"></span></button></div>'
-            '<details class="package-details"><summary>Package files and verification</summary><dl>'
-            f'<div><dt>Package</dt><dd><a href="{filename}">{filename}</a></dd></div>'
-            f'<div><dt>Signature</dt><dd><a href="{signature}">{signature}</a></dd></div>'
-            f'<div><dt>SHA-256</dt><dd><code>{html.escape(record["checksum"])}</code></dd></div>'
-            '</dl></details></article>')
+            '<p>Install the latest version from this repository:</p>'
+            + command_block(command, f"package-command-{index}") + files(record) + history + '</article>')
     catalog = ('<div class="package-grid" aria-label="Verified published packages">' +
                "".join(cards) + "</div>") if cards else "<p>No enabled packages published yet.</p>"
     binary_rows = []

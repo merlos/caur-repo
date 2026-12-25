@@ -3,7 +3,7 @@
 set -u
 
 DATABASE='caur-repo'
-PAGES_URL='https://www.merlos.org/caur-repo'
+PAGES_URL='https://caur-repo.merlos.org'
 FINGERPRINT='7B3B5A9276002717DCCD9FE4C49B656B59821BCF'
 KEY_URL="$PAGES_URL/repository-signing-key.asc"
 STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
