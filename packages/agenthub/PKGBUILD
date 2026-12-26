@@ -1,5 +1,5 @@
 pkgname=agenthub
-pkgver=0.3.1
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Local OpenAI-compatible gateway for desktop applications"
 arch=('x86_64' 'aarch64')
@@ -10,7 +10,7 @@ makedepends=('cargo' 'nodejs' 'npm' 'rust')
 # GCC LTO native objects are incompatible with Rust's lld linker.
 options=('!lto')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/${pkgname}-${pkgver}-source.tar.gz")
-sha256sums=('1b13780aff28cadd092dd5947144ec01139855019f05a982ca05759e620f4668')
+sha256sums=('6a141d72988a6e50f512adbd7940526e0f37fbe373c05bb0d411f87d53669ad2')
 
 prepare() {
   cd "${pkgname}-${pkgver}"

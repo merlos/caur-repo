@@ -1,6 +1,6 @@
 pkgbase = agenthub
 	pkgdesc = Local OpenAI-compatible gateway for desktop applications
-	pkgver = 0.3.1
+	pkgver = 0.4.0
 	pkgrel = 1
 	url = https://github.com/merlos/agenthub
 	arch = x86_64
@@ -15,7 +15,7 @@ pkgbase = agenthub
 	depends = libsecret
 	depends = dbus
 	options = !lto
-	source = agenthub-0.3.1.tar.gz::https://github.com/merlos/agenthub/releases/download/v0.3.1/agenthub-0.3.1-source.tar.gz
-	sha256sums = 1b13780aff28cadd092dd5947144ec01139855019f05a982ca05759e620f4668
+	source = agenthub-0.4.0.tar.gz::https://github.com/merlos/agenthub/releases/download/v0.4.0/agenthub-0.4.0-source.tar.gz
+	sha256sums = 6a141d72988a6e50f512adbd7940526e0f37fbe373c05bb0d411f87d53669ad2
 
 pkgname = agenthub
