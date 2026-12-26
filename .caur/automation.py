@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""caur template 2.7.0 automation. Only this file and templates are generated.
+"""caur template 2.8.0 automation. Only this file and templates are generated.
 
 Untrusted package shell code runs exclusively in disposable Arch containers.
 Signing never invokes PKGBUILD code. Secrets are never passed to containers.
@@ -342,7 +342,7 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0", "2.8.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
@@ -385,7 +385,7 @@ def load():
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
         entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge", "build"), (1, 2, 3))
-        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0"):
+        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0", "2.8.0"):
             fail("package schema 3 requires template 2.0.0; run caur upgrade")
         if "build" in entry and entry["schema_version"] != 3:
             fail("build settings require package schema 3 and template 2.0.0")
@@ -399,7 +399,7 @@ def load():
         if entry["schema_version"] != 3 and (entry["schema_version"] == 2) != ("release_archive" in source):
             fail("package schema 2 requires release_archive; checkout imports use schema 1")
         if "release_archive" in source:
-            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0"):
+            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0", "2.8.0"):
                 fail("release-archive packages require template 1.1.0; run caur upgrade")
             archive_policy(source["release_archive"])
         slug(source["repository"])
@@ -1201,6 +1201,7 @@ def check_definition_site(config):
     escape = lambda value: html.escape(value, quote=True).replace("&#x27;", "&#39;")
     template = regular("templates/index.html.tmpl").read_text()
     expected = (template.replace("{{database}}", escape(config["repository"]["database_name"]))
+                .replace("{{owner}}", escape(config["github"]["owner"]))
                 .replace("{{pages_url}}", escape(config["github"]["pages_url"]))
                 .replace("{{fingerprint}}", escape(config["signing"]["fingerprint"]))
                 .replace("{{setup}}", "<pre>" + escape(installation(config)) + "</pre>")
@@ -1896,6 +1897,7 @@ def render_site(config, packages, directory, records):
                             '<p>No package binaries are currently stored.</p></details>')
     template = regular("templates/index.html.tmpl").read_text()
     substitutions = {"database": html.escape(config["repository"]["database_name"]),
+                     "owner": html.escape(config["github"]["owner"], quote=True),
                      "pages_url": html.escape(config["github"]["pages_url"], quote=True),
                      "fingerprint": config["signing"]["fingerprint"],
                      "setup": markdown_html(installation(config)), "catalog": catalog,
