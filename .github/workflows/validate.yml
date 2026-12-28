@@ -33,6 +33,11 @@ jobs:
         env:
           CAUR_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 .caur/automation.py pr-validate --base "$CAUR_BASE_SHA"
+      # Temporary PR #22 investigation; does not replace or bypass validation.
+      - name: Diagnose ARM signature verification after failure
+        if: ${{ failure() && matrix.architecture == 'aarch64' }}
+        timeout-minutes: 10
+        run: python3 .caur/diagnose-arm-signatures.py
       - name: Store validated unsigned packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
