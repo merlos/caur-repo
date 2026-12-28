@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""caur template 2.8.0 automation. Only this file and templates are generated.
+"""caur template 2.9.0 automation. Only this file and templates are generated.
 
 Untrusted package shell code runs exclusively in disposable Arch containers.
 Signing never invokes PKGBUILD code. Secrets are never passed to containers.
@@ -30,7 +30,10 @@ import urllib.request
 
 import yaml
 
-IMAGE = os.environ.get("CAUR_ARCH_IMAGE", "archlinux:base")
+TARGET = os.environ.get("CAUR_TARGET_ARCH", os.uname().machine)
+IMAGES = {"x86_64": "archlinux:base",
+          "aarch64": "ghcr.io/fwcd/archlinux@sha256:0a5158a55c5b702976e7fb3fe3c593b11156fe1f1fab1059ae5224042419a98b"}
+IMAGE = os.environ.get("CAUR_ARCH_IMAGE", IMAGES.get(TARGET, ""))
 WORK = Path(".caur-work")
 START = "<!-- caur:generated:start -->"
 END = "<!-- caur:generated:end -->"
@@ -39,6 +42,35 @@ REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 OWNER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 SHA = re.compile(r"^[a-f0-9]{40}$")
 FINGERPRINT = re.compile(r"^[A-F0-9]{40}$")
+
+
+def architectures(config):
+    return [config["repository"]["architecture"]] + config["repository"].get("additional_architectures", [])
+
+
+def database_name(config, target):
+    base = config["repository"]["database_name"]
+    return base if target == "x86_64" else base + "-aarch64"
+
+
+def package_targets(config, info):
+    return [target for target in architectures(config)
+            if target in info["architectures"] or "any" in info["architectures"]]
+
+
+def build_target(config, entry):
+    targets = package_targets(config, entry["_info"])
+    # Architecture-independent artifacts have a single producer to avoid collisions.
+    return TARGET in targets and ("any" not in entry["_info"]["architectures"] or TARGET == targets[0])
+
+
+def update_target(config, entry):
+    targets = package_targets(config, entry["_info"])
+    return bool(targets) and TARGET == targets[0]
+
+
+def artifact_architecture(info, target):
+    return "any" if "any" in info["architectures"] else target
 
 
 def fail(message):
@@ -288,8 +320,8 @@ def srcinfo(text):
     arches = fields.get("arch", [])
     if any(not re.fullmatch(r"[a-z0-9][a-z0-9_]*", arch) for arch in arches):
         fail("invalid architecture declaration")
-    if not any(arch in ("any", "x86_64") for arch in arches):
-        fail("package must support x86_64 or declare arch=any")
+    if not any(arch in ("any", "x86_64", "aarch64") for arch in arches):
+        fail("package must support x86_64, aarch64 or declare arch=any")
     if not fields.get("license") or any(not v for v in fields["license"]):
         fail("licenses are required")
     sources = [v for k, values in fields.items() if k == "source" or k.startswith("source_") for v in values]
@@ -300,11 +332,11 @@ def srcinfo(text):
         fail("VCS sources are unsupported")
     dependencies = []
     for key in ("depends", "makedepends", "checkdepends", "optdepends"):
-        for dep in fields.get(key, []) + fields.get(key + "_x86_64", []):
+        for dep in fields.get(key, []) + fields.get(key + "_x86_64", []) + fields.get(key + "_aarch64", []):
             if not re.fullmatch(r"[a-z0-9][a-z0-9@._+\-]*(?:[<>=]+[^\s]+)?(?:: .+)?", dep):
                 fail(f"invalid dependency declaration {dep!r}")
-            if key != "optdepends":
-                dependencies.append(dep)
+        if key != "optdepends":
+            dependencies.extend(fields.get(key, []) + fields.get(key + "_" + TARGET, []))
     return {"name": name, "version": ver, "pkgrel": rel, "full_version": f"{ver}-{rel}",
             "description": one("pkgdesc"), "architectures": arches, "licenses": fields["license"],
             "dependencies": sorted(set(dependencies)), "fields": fields}
@@ -329,7 +361,7 @@ def subset(text, info):
         fail("PKGBUILD pkgrel differs from .SRCINFO")
     if re.search(r"(?m)^\s*(?:epoch\s*=|(?:function\s+)?pkgver\s*(?:\(\s*\))?\s*\{)", text):
         fail("epoch and dynamic pkgver() are unsupported")
-    arrays = re.findall(r"(?ms)^\s*source(?:_x86_64)?\s*=\s*\((.*?)\)", text)
+    arrays = re.findall(r"(?ms)^\s*source(?:_x86_64|_aarch64)?\s*=\s*\((.*?)\)", text)
     if not arrays:
         fail("standard source arrays are required")
     for body in arrays:
@@ -342,12 +374,14 @@ def subset(text, info):
 
 def load():
     metadata = document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
-    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0", "2.8.0"):
+    if metadata["template_version"] not in ("1.0.0", "1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0", "2.8.0", "2.9.0"):
         fail("unsupported template; run caur upgrade with a compatible CLI")
     for key in ("created_by", "last_upgraded_by"):
         if not isinstance(metadata[key], str) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][\w.+-]+)?", metadata[key]):
             fail(f"{key} must be a semantic version")
-    config = document("repository.yaml", ("schema_version", "github", "repository", "updates", "retention", "signing"), ("website",), (1, 2))
+    config = document("repository.yaml", ("schema_version", "github", "repository", "updates", "retention", "signing"), ("website",), (1, 2, 3))
+    if config["schema_version"] == 3 and metadata["template_version"] != "2.9.0":
+        fail("repository schema 3 requires template 2.9.0")
     if config["schema_version"] == 1:
         if "website" in config:
             fail("repository schema 1 does not support website settings")
@@ -362,8 +396,15 @@ def load():
     slug(f'{gh["owner"]}/{gh["repository"]}')
     run(["git", "check-ref-format", "--branch", gh["default_branch"]])
     validate_pages_url(gh["pages_url"], gh["owner"], gh["repository"])
-    exact(config["repository"], ("database_name", "architecture"))
-    if not REPO.fullmatch(config["repository"]["database_name"]) or config["repository"]["architecture"] != "x86_64":
+    exact(config["repository"], ("database_name", "architecture"),
+          ("additional_architectures",) if config["schema_version"] == 3 else ())
+    additional = config["repository"].get("additional_architectures", [])
+    if not isinstance(additional, list) or any(not isinstance(a, str) for a in additional):
+        fail("additional_architectures must be a list of architecture names")
+    targets = architectures(config)
+    if (not REPO.fullmatch(config["repository"]["database_name"]) or
+            any(a not in IMAGES for a in targets) or len(set(targets)) != len(targets) or
+            (config["schema_version"] < 3 and targets != ["x86_64"])):
         fail("invalid database name or architecture")
     exact(config["updates"], ("schedule",))
     cron = config["updates"]["schedule"]
@@ -385,7 +426,7 @@ def load():
         if directory.is_symlink() or not directory.is_dir():
             fail(f"unexpected package path {directory}")
         entry = document(directory / "package.yaml", ("schema_version", "name", "source", "updates", "enabled"), ("purge", "build"), (1, 2, 3))
-        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0", "2.8.0"):
+        if entry["schema_version"] == 3 and metadata["template_version"] not in ("2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0", "2.8.0", "2.9.0"):
             fail("package schema 3 requires template 2.0.0; run caur upgrade")
         if "build" in entry and entry["schema_version"] != 3:
             fail("build settings require package schema 3 and template 2.0.0")
@@ -399,7 +440,7 @@ def load():
         if entry["schema_version"] != 3 and (entry["schema_version"] == 2) != ("release_archive" in source):
             fail("package schema 2 requires release_archive; checkout imports use schema 1")
         if "release_archive" in source:
-            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0", "2.8.0"):
+            if metadata["template_version"] not in ("1.1.0", "2.0.0", "2.1.0", "2.2.0", "2.3.0", "2.4.0", "2.4.1", "2.5.0", "2.6.0", "2.7.0", "2.8.0", "2.9.0"):
                 fail("release-archive packages require template 1.1.0; run caur upgrade")
             archive_policy(source["release_archive"])
         slug(source["repository"])
@@ -426,6 +467,8 @@ def load():
             fail("package directory, .SRCINFO, and package.yaml must match")
         subset(regular(directory / "PKGBUILD").read_text(), info)
         entry["_info"] = info
+        if not package_targets(config, info):
+            fail(f"{name}: package supports none of the configured repository architectures")
         entry["_path"] = directory
         packages.append(entry)
     return config, packages
@@ -458,11 +501,22 @@ def builder_identity_setup(uid, gid):
             f"useradd --create-home --no-user-group --non-unique --uid {uid} --gid {gid} builder")
 
 
+def initialize_arm_keyring(container):
+    # The ARM image removes its local certification private key before shipping.
+    # Restore it without a tty, and repopulate distribution trust after upgrades.
+    # GPG diagnostics stay hidden even when Docker verbose logging is enabled.
+    progress("Initializing the isolated Arch Linux ARM package keyring...")
+    run(["docker", "exec", container, "bash", "-euc",
+         "pacman-key --init && pacman-key --populate archlinuxarm"], secret=True)
+
+
 @contextlib.contextmanager
 def arch(directory, *, network=True):
     """No HOME, Docker socket, token, signing key, or host checkout is mounted."""
     directory = Path(directory).resolve()
     identity = builder_identity_setup(os.getuid(), os.getgid())
+    if TARGET not in IMAGES or os.uname().machine != TARGET:
+        fail("native x86_64 or aarch64 runner required; target differs from host architecture")
     progress("Starting an isolated Arch container (the image may need downloading)...")
     container = run(["docker", "run", "-d", "--rm", "--cap-drop=ALL",
                      "--cap-add=CHOWN", "--cap-add=SETUID", "--cap-add=SETGID",
@@ -471,10 +525,16 @@ def arch(directory, *, network=True):
                      "--cpus=2", "--network=bridge" if network else "--network=none",
                      "-v", f"{directory}:/work:rw", IMAGE, "sleep", "infinity"]).strip()
     try:
+        if TARGET == "aarch64":
+            initialize_arm_keyring(container)
         progress("Installing/updating Arch build dependencies; first setup can take several minutes...")
         run(["docker", "exec", container, "bash", "-euc",
+             f'test "$(uname -m)" = {shlex.quote(TARGET)} && '
              "pacman -Syu --noconfirm --needed base-devel pacman-contrib python "
+             f'&& source /etc/makepkg.conf && test "$CARCH" = {shlex.quote(TARGET)} '
              "&& " + identity + " && printf '\\nOPTIONS+=(!debug)\\n' >> /etc/makepkg.conf"])
+        if TARGET == "aarch64":
+            initialize_arm_keyring(container)
         yield container
     finally:
         # Cleanup errors must not replace the original failure.
@@ -767,7 +827,7 @@ def archive_info(path):
             fail(f"artifact needs exactly one {key}")
         return values[0]
     name, ver, architecture = one("pkgname"), one("pkgver"), one("arch")
-    if not NAME.fullmatch(name) or architecture not in ("any", "x86_64") or ":" in ver:
+    if not NAME.fullmatch(name) or architecture not in ("any", "x86_64", "aarch64") or ":" in ver:
         fail("unexpected artifact package metadata")
     safe_filename(path.name)
     expected = f"{name}-{ver}-{architecture}.pkg.tar.zst"
@@ -962,6 +1022,8 @@ def build(entry, output, *, update=False):
             run(["docker", "network", "connect", "bridge", container])
             info = srcinfo(text)
             subset(regular(scratch / "PKGBUILD").read_text(), info)
+            if TARGET not in info["architectures"] and "any" not in info["architectures"]:
+                fail(f"{entry['name']}: package does not support build target {TARGET}")
             if not update and text != regular(entry["_path"] / ".SRCINFO").read_text():
                 fail(f'{entry["name"]}: .SRCINFO differs from isolated makepkg output; regenerate it')
             if info["name"] != entry["name"]:
@@ -979,7 +1041,9 @@ def build(entry, output, *, update=False):
                 fail("clean build must produce exactly one supported package")
             artifact = regular(artifacts[0])
             metadata = archive_info(artifact)
-            if metadata["name"] != info["name"] or metadata["version"] != info["full_version"] or metadata["architecture"] not in info["architectures"]:
+            if (metadata["name"] != info["name"] or metadata["version"] != info["full_version"] or
+                    metadata["architecture"] not in info["architectures"] or
+                    metadata["architecture"] != artifact_architecture(info, TARGET)):
                 fail("built artifact metadata differs from validated .SRCINFO")
             shutil.copyfile(artifact, output / artifact.name)
             if update:
@@ -990,7 +1054,16 @@ def build(entry, output, *, update=False):
 
 def installation(config):
     gh, db, signing = config["github"], config["repository"], config["signing"]
-    return f"""Only x86_64 is supported. Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
+    if config["schema_version"] < 3:
+        introduction = "Only x86_64 is supported."
+        sections = f"```ini\n[{db['database_name']}]\nSigLevel = Required DatabaseRequired\nServer = {gh['pages_url']}\n```"
+    else:
+        introduction = ("Supported Linux architectures: " + ", ".join(architectures(config)) +
+                        ". ARM64 requires Arch Linux ARM; macOS is not supported. Choose only the section matching `uname -m`.")
+        sections = "\n\n".join(
+            f"{target}:\n\n```ini\n[{database_name(config, target)}]\nSigLevel = Required DatabaseRequired\nServer = {gh['pages_url']}\n```"
+            for target in architectures(config))
+    return f"""{introduction} Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
 
 Expected fingerprint: `{signing['fingerprint']}`
 
@@ -1017,11 +1090,7 @@ rm /tmp/repository-signing-key.asc
 
 Add to `/etc/pacman.conf`:
 
-```ini
-[{db['database_name']}]
-SigLevel = Required DatabaseRequired
-Server = {gh['pages_url']}
-```
+{sections}
 
 ```bash
 sudo pacman -Syy
@@ -1043,6 +1112,7 @@ def selected_style(config):
 def setup_script(config):
     template = regular("templates/setup.sh.tmpl").read_text()
     values = {"database": config["repository"]["database_name"],
+              "architectures": " ".join(architectures(config)),
               "pages_url": config["github"]["pages_url"],
               "fingerprint": config["signing"]["fingerprint"]}
     for key, value in values.items():
@@ -1126,13 +1196,17 @@ def validate(do_build, only_missing=False):
     output = WORK / "build"
     output.mkdir(parents=True, exist_ok=True)
     write_json(output / "build-state.json", {"schema_version": 1, "packages": [p["name"] for p in packages if p["enabled"]]})
+    if do_build and TARGET not in architectures(config):
+        print(f"Skipped builds: {TARGET} is not configured. Configuration and public key validated.")
+        return
     previous = fetch_previous(config, WORK / "build-previous") if only_missing else None
     for entry in packages:
         # Disabled definitions remain reviewed but do not build or update.
-        if entry["enabled"]:
+        if entry["enabled"] and (not do_build or build_target(config, entry)):
             progress(f'Validating enabled package {entry["name"]}...')
             if do_build:
                 already_published = any(p["name"] == entry["name"] and p["version"] == entry["_info"]["full_version"]
+                                        and p["architecture"] == artifact_architecture(entry["_info"], TARGET)
                                         for p in (previous or {}).get("packages", []))
                 if already_published:
                     actual = inspect(entry["_path"])
@@ -1145,6 +1219,8 @@ def validate(do_build, only_missing=False):
                 actual = inspect(entry["_path"])
                 if actual != regular(entry["_path"] / ".SRCINFO").read_text():
                     fail(f'{entry["name"]}: stale .SRCINFO')
+        elif entry["enabled"] and do_build:
+            print(f'{entry["name"]}: skipped on {TARGET}; unsupported target or architecture-independent artifact has another producer')
     if do_build:
         # Exercise repo-add and site assembly without exposing signing material.
         progress("Testing repository database and catalog assembly without signing...")
@@ -1184,7 +1260,7 @@ def pr_plan(base, packages):
     if set(old) - set(current):
         fail("do not delete tracked package definitions; disable or purge explicitly")
     # Automation or publication/build workflow edits can affect every recipe.
-    broad = any(path.startswith(".caur/") or
+    broad = any(path.startswith(".caur/") or path == "repository.yaml" or
                 path in (".github/workflows/validate.yml", ".github/workflows/publish.yml")
                 for path in changed)
     selected = []
@@ -1196,14 +1272,17 @@ def pr_plan(base, packages):
     return selected, old
 
 
-def check_definition_site(config):
+def check_definition_site(config, metadata=None):
     """Check the committed definition preview, not the deployed package catalog."""
+    metadata = metadata or document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
     escape = lambda value: html.escape(value, quote=True).replace("&#x27;", "&#39;")
     template = regular("templates/index.html.tmpl").read_text()
     expected = (template.replace("{{database}}", escape(config["repository"]["database_name"]))
                 .replace("{{owner}}", escape(config["github"]["owner"]))
                 .replace("{{pages_url}}", escape(config["github"]["pages_url"]))
                 .replace("{{fingerprint}}", escape(config["signing"]["fingerprint"]))
+                .replace("{{caur_version}}", escape(metadata["last_upgraded_by"]))
+                .replace("{{template_version}}", escape(metadata["template_version"]))
                 .replace("{{setup}}", "<pre>" + escape(installation(config)) + "</pre>")
                 .replace("{{catalog}}", "<p>No packages published yet. Package definitions are not the published catalog.</p>")
                 .replace("{{binary_inventory}}", '<details class="binary-inventory"><summary>Browse published binaries — 0 binaries, 0 B</summary><p>No package binaries are currently stored.</p></details>'))
@@ -1227,7 +1306,8 @@ def pr_validate(base):
     with keyring(config):
         pass  # Public-key fingerprint/expiry check only; no signing credentials.
     selected, old = pr_plan(base, packages)
-    progress(f"Git diff selected {len(selected)} enabled package build(s).")
+    selected = [p for p in selected if build_target(config, p)]
+    progress(f"Git diff selected {len(selected)} enabled package build(s) on {TARGET}.")
     # Exercise the exact production purge filter for multiple versions without
     # downloads, Docker, version comparisons, signing or deployment.
     records = [{"name": name, "version": version}
@@ -1366,15 +1446,21 @@ def manifest(config, *, optional=False):
                 raise
             fail("site exists but manifest is missing; recover the previous verified artifact")
         fail(f"HTTPS manifest request failed: HTTP {error.code}; not an empty repository")
-    if not isinstance(value, dict) or value.get("schema_version") != 1:
+    return validate_manifest(config, value)
+
+
+def validate_manifest(config, value):
+    if (not isinstance(value, dict) or type(value.get("schema_version")) is not int or
+            value.get("schema_version") not in (1, 2)):
         fail("invalid published manifest schema")
+    targets = manifest_architectures(value)
     if value.get("fingerprint") != config["signing"]["fingerprint"] or value.get("database_name") != config["repository"]["database_name"]:
         fail("published manifest identity does not match configuration; explicit key rotation/recovery required")
     if not isinstance(value.get("files"), dict) or not isinstance(value.get("packages"), list):
         fail("published manifest missing files or packages")
     for name, checksum in value["files"].items():
         safe_filename(name)
-        db = re.escape(config["repository"]["database_name"])
+        db = "(?:" + "|".join(re.escape(database_name(config, target)) for target in targets) + ")"
         allowed = (name in ("index.html", "packages.json", "repository-signing-key.asc", "setup.sh", "style.css") or
                    re.fullmatch(rf"{db}\.(?:db|files)(?:\.tar\.gz)?(?:\.sig)?", name) or
                    re.fullmatch(r"[a-z0-9][a-z0-9@._+\-]*\.pkg\.tar\.zst(?:\.sig)?", name))
@@ -1383,6 +1469,18 @@ def manifest(config, *, optional=False):
         if not isinstance(checksum, str) or not re.fullmatch(r"[a-f0-9]{64}", checksum):
             fail("invalid manifest checksum")
     return value
+
+
+def manifest_architectures(value):
+    if type(value.get("schema_version")) is not int:
+        fail("invalid manifest schema")
+    if value.get("schema_version") == 1:
+        return ["x86_64"]
+    targets = value.get("architectures")
+    if (value.get("schema_version") != 2 or not isinstance(targets, list) or not targets or
+            any(not isinstance(a, str) or a not in IMAGES for a in targets) or len(set(targets)) != len(targets)):
+        fail("invalid manifest architectures")
+    return targets
 
 
 def updates():
@@ -1400,7 +1498,7 @@ def updates():
     plans = []
     failures = []
     for entry in packages:
-        if not entry["enabled"] or (selected and selected != entry["name"]):
+        if not entry["enabled"] or not update_target(config, entry) or (selected and selected != entry["name"]):
             continue
         source = entry["source"]["repository"]
         try:
@@ -1486,6 +1584,46 @@ def write_failures(path, failures):
     write_json(path, {"schema_version": 1, "failures": failures})
 
 
+def collect_updates():
+    """Combine disjoint native preparation results, without executing definitions."""
+    config, packages = load()
+    package_map = {p["name"]: p for p in packages}
+    output = WORK / "updates"
+    output.mkdir(parents=True)
+    plans, failures, seen = [], [], set()
+    for target in IMAGES:
+        source = WORK / "update-input" / f"caur-updates-{target}"
+        batch = read_json(source / "plans.json")
+        if not isinstance(batch, list):
+            fail("invalid native update plans")
+        for plan in batch:
+            exact(plan, ("name", "old", "new", "release", "source"))
+            name = plan["name"]
+            if not isinstance(name, str) or not NAME.fullmatch(name) or name in seen:
+                fail("duplicate or unsafe native update package")
+            entry = package_map.get(name)
+            targets = package_targets(config, entry["_info"]) if entry else []
+            if not entry or not entry["enabled"] or not targets or target != targets[0]:
+                fail("native update came from an unexpected architecture")
+            seen.add(name)
+            directory = output / name
+            directory.mkdir()
+            for filename in ("PKGBUILD", ".SRCINFO"):
+                shutil.copyfile(regular(source / name / filename), directory / filename)
+            plans.append(plan)
+        for failure in validated_failures(source / "failures.json"):
+            entry = package_map.get(failure["package"])
+            targets = package_targets(config, entry["_info"]) if entry else []
+            if (not entry or not entry["enabled"] or not targets or target != targets[0] or
+                    failure["package"] in seen or failure["source"] != entry["source"]["repository"]):
+                fail("unexpected native preparation failure")
+            seen.add(failure["package"])
+            failures.append(failure)
+    write_json(output / "plans.json", plans)
+    write_failures(output / "failures.json", failures)
+    validated_update_plans(packages)
+
+
 def validated_update_plans(packages):
     package_map = {entry["name"]: entry for entry in packages}
     plans = read_json(WORK / "updates/plans.json")
@@ -1537,7 +1675,8 @@ def update_pr_body(plan, new):
 ## Validation
 
 - Metadata validation passed.
-- A clean isolated Arch x86_64 build passed.
+- A clean isolated Arch build passed on the package's preparation target.
+- Required PR CI checks every configured architecture supported by the package before merge.
 
 ## Review and publication
 
@@ -1721,13 +1860,16 @@ def fetch_previous(config, destination):
     if value is None:
         return None
     destination.mkdir(parents=True, exist_ok=True)
-    db = config["repository"]["database_name"]
     for filename, expected in value["files"].items():
         safe_filename(filename)
         path = destination / filename
         sources = [filename]
-        pairs = {f"{db}.db": f"{db}.db.tar.gz", f"{db}.files": f"{db}.files.tar.gz",
-                 f"{db}.db.sig": f"{db}.db.tar.gz.sig", f"{db}.files.sig": f"{db}.files.tar.gz.sig"}
+        pairs = {}
+        for target in manifest_architectures(value):
+            name = database_name(config, target)
+            for kind in ("db", "files"):
+                for suffix in ("", ".sig"):
+                    pairs[f"{name}.{kind}{suffix}"] = f"{name}.{kind}.tar.gz{suffix}"
         for alias, canonical in pairs.items():
             other = canonical if filename == alias else alias if filename == canonical else None
             if other and value["files"].get(other) == expected:
@@ -1742,7 +1884,12 @@ def fetch_previous(config, destination):
 
 
 def database(config, directory):
-    db = config["repository"]["database_name"]
+    for target in architectures(config):
+        target_database(config, directory, target)
+
+
+def target_database(config, directory, target):
+    db = database_name(config, target)
     inspected = [(artifact, archive_info(artifact)) for artifact in directory.glob("*.pkg.tar.zst")]
     # repo-add replaces an entry as it iterates; feed versions oldest to newest
     # using Arch ordering, not filename sorting (1.10 must replace 1.9).
@@ -1752,7 +1899,11 @@ def database(config, directory):
             return (a["name"] > b["name"]) - (a["name"] < b["name"])
         return compare(a["version"], b["version"])
     inspected.sort(key=functools.cmp_to_key(order))
-    artifacts = [artifact for artifact, _ in inspected]
+    compatible = [(artifact, info) for artifact, info in inspected if info["architecture"] in (target, "any")]
+    for left, right in zip(compatible, compatible[1:]):
+        if left[1]["name"] == right[1]["name"] and compare(left[1]["version"], right[1]["version"]) == 0:
+            fail(f"ambiguous compatible package versions for {target}: {left[0].name} and {right[0].name}; use distinct pkgrel values")
+    artifacts = [artifact for artifact, _ in compatible]
     # repo-add runs without any private key or passphrase mounted/inherited.
     args = [f"{db}.db.tar.gz"] + [artifact.name for artifact in artifacts]
     with arch(directory) as container:
@@ -1777,7 +1928,7 @@ def database(config, directory):
 def retain(config, packages, records):
     by_name = {}
     for record in publication_candidates(packages, records):
-        by_name.setdefault(record["name"], []).append(record)
+        by_name.setdefault((record["name"], record.get("architecture", "x86_64")), []).append(record)
     result = []
     count = config["retention"]["versions_per_package"]
     for name, group in sorted(by_name.items()):
@@ -1801,7 +1952,8 @@ def human_size(size):
             return f"{value:.1f} {unit}"
 
 
-def render_site(config, packages, directory, records):
+def render_site(config, packages, directory, records, metadata=None):
+    metadata = metadata or document(".caur.yaml", ("schema_version", "template_version", "created_by", "last_upgraded_by"))
     enabled = {entry["name"] for entry in packages if entry["enabled"]}
     active = [record for record in records if record["name"] in enabled]
     def files(record):
@@ -1828,16 +1980,19 @@ def render_site(config, packages, directory, records):
 
     by_name = {}
     for record in active:
-        by_name.setdefault(record["name"], []).append(record)
+        by_name.setdefault((record["name"], record["architecture"]), []).append(record)
     cards = []
-    for index, (package_name, group) in enumerate(sorted(by_name.items())):
+    for index, ((package_name, architecture), group) in enumerate(sorted(by_name.items())):
         group.sort(key=functools.cmp_to_key(lambda a, b: compare(a["version"], b["version"])), reverse=True)
         for left, right in zip(group, group[1:]):
             if compare(left["version"], right["version"]) == 0:
                 fail(f"published versions of {package_name} compare equal: {left['version']} and {right['version']}")
         record = group[0]
         name = html.escape(package_name)
-        command = f'sudo pacman -S {config["repository"]["database_name"]}/{package_name}'
+        target = architecture if architecture != "any" else architectures(config)[0]
+        command = f'sudo pacman -S {database_name(config, target)}/{package_name}'
+        if architecture == "any" and len(architectures(config)) > 1:
+            command = f"sudo pacman -S {package_name}"
         older = []
         for number, old in enumerate(group[1:]):
             filename = safe_filename(old["artifact_filename"])
@@ -1900,6 +2055,8 @@ def render_site(config, packages, directory, records):
                      "owner": html.escape(config["github"]["owner"], quote=True),
                      "pages_url": html.escape(config["github"]["pages_url"], quote=True),
                      "fingerprint": config["signing"]["fingerprint"],
+                     "caur_version": html.escape(metadata["last_upgraded_by"]),
+                     "template_version": html.escape(metadata["template_version"]),
                      "setup": markdown_html(installation(config)), "catalog": catalog,
                      "binary_inventory": binary_inventory}
     for key, value in substitutions.items():
@@ -1915,6 +2072,8 @@ def verify_directory(config, directory):
     progress(f"Verifying publication artifact structure and checksums in {Path(directory).name}...")
     directory = Path(directory)
     value = read_json(directory / "manifest.json")
+    validate_manifest(config, value)
+    targets = manifest_architectures(value)
     if value.get("fingerprint") != config["signing"]["fingerprint"] or value.get("database_name") != config["repository"]["database_name"]:
         fail("artifact identity mismatch")
     expected_files = set(value["files"]) | {"manifest.json"}
@@ -1926,22 +2085,28 @@ def verify_directory(config, directory):
             fail(f"artifact checksum mismatch: {filename}")
     with keyring(config) as env:
         progress("Verifying package metadata and detached signatures...")
+        seen = set()
         for record in value["packages"]:
             filename = safe_filename(record["artifact_filename"])
             info = archive_info(directory / filename)
+            identity = (info["name"], info["version"], info["architecture"])
+            if identity in seen or info["architecture"] not in targets + ["any"]:
+                fail("duplicate or unsupported manifest package architecture")
+            seen.add(identity)
             if info["name"] != record["name"] or info["version"] != record["version"] or info["architecture"] != record["architecture"]:
                 fail("manifest package differs from archive metadata")
             if record["checksum"] != checksum(directory / filename) or record["signature_filename"] != filename + ".sig":
                 fail("manifest package checksum/signature mismatch")
             slug(record["source_repository"])
             verify_signature(directory / filename, env)
-        db = config["repository"]["database_name"]
-        for kind in ("db", "files"):
-            canonical, alias = directory / f"{db}.{kind}.tar.gz", directory / f"{db}.{kind}"
-            if checksum(canonical) != checksum(alias):
-                fail("canonical database and pacman alias differ")
-            verify_signature(canonical, env)
-            verify_signature(alias, env)
+        for target in targets:
+            db = database_name(config, target)
+            for kind in ("db", "files"):
+                canonical, alias = directory / f"{db}.{kind}.tar.gz", directory / f"{db}.{kind}"
+                if checksum(canonical) != checksum(alias):
+                    fail("canonical database and pacman alias differ")
+                verify_signature(canonical, env)
+                verify_signature(alias, env)
     if (directory / "repository-signing-key.asc").read_bytes() != regular(config["signing"]["public_key_file"]).read_bytes():
         fail("artifact public key differs from committed public key")
 
@@ -1975,9 +2140,12 @@ def publish():
         if not entry or not entry["enabled"]:
             fail("build returned an unknown/disabled package")
         info = entry["_info"]
-        if metadata["version"] != info["full_version"] or metadata["architecture"] not in info["architectures"]:
+        if (metadata["version"] != info["full_version"] or metadata["architecture"] not in info["architectures"] or
+                metadata["architecture"] not in architectures(config) + ["any"] or
+                metadata["architecture"] != artifact_architecture(info, metadata["architecture"])):
             fail("build artifact differs from authoritative package version/architecture")
-        existing = next((r for r in records if r["name"] == metadata["name"] and r["version"] == metadata["version"]), None)
+        existing = next((r for r in records if r["name"] == metadata["name"] and r["version"] == metadata["version"]
+                         and r["architecture"] == metadata["architecture"]), None)
         if existing:
             # Rebuilding the same revision can differ in timestamps; preserve the verified published binary.
             print(f'Retained existing {metadata["name"]} {metadata["version"]}; idempotent publication')
@@ -1987,8 +2155,11 @@ def publish():
                       checksum=checksum(artifact), publication_time=publication_time)
         records.append(record)
     for entry in packages:
-        if entry["enabled"] and not any(r["name"] == entry["name"] and r["version"] == entry["_info"]["full_version"] for r in records):
-            fail(f'missing build artifact for enabled package {entry["name"]}')
+        if entry["enabled"]:
+            for target in package_targets(config, entry["_info"]):
+                if not any(r["name"] == entry["name"] and r["version"] == entry["_info"]["full_version"]
+                           and r["architecture"] == artifact_architecture(entry["_info"], target) for r in records):
+                    fail(f'missing {target} build artifact for enabled package {entry["name"]}')
     progress("Applying retention and package disable/purge policy...")
     kept = retain(config, packages, records)
     progress("Importing protected signing material and signing new publication files...")
@@ -2005,15 +2176,17 @@ def publish():
                 sign(public / filename, config, env)
         progress("Generating and signing the pacman repository databases...")
         database(config, public)
-        for kind in ("db", "files"):
-            for suffix in (kind, kind + ".tar.gz"):
-                sign(public / f'{config["repository"]["database_name"]}.{suffix}', config, env)
+        for target in architectures(config):
+            for kind in ("db", "files"):
+                for suffix in (kind, kind + ".tar.gz"):
+                    sign(public / f'{database_name(config, target)}.{suffix}', config, env)
     shutil.copyfile(regular(config["signing"]["public_key_file"]), public / "repository-signing-key.asc")
     progress("Rendering the consumer catalog and setup files...")
     render_site(config, packages, public, kept)
     files = {regular(path).name: checksum(path) for path in sorted(public.iterdir())}
     write_json(public / "manifest.json", {
-        "schema_version": 1, "commit": os.environ.get("GITHUB_SHA", run(["git", "rev-parse", "HEAD"]).strip()),
+        "schema_version": 2, "architectures": architectures(config),
+        "commit": os.environ.get("GITHUB_SHA", run(["git", "rev-parse", "HEAD"]).strip()),
         "fingerprint": config["signing"]["fingerprint"], "database_name": config["repository"]["database_name"],
         "publication_time": publication_time, "packages": kept, "files": files,
     })
@@ -2039,17 +2212,20 @@ def consumer(config, directory):
     progress("Verifying the assembled publication before consumer testing...")
     directory = Path(directory).resolve()
     verify_directory(config, directory)
+    if TARGET not in architectures(config):
+        print(f"Skipped consumer verification: {TARGET} is not configured.")
+        return
     with tempfile.TemporaryDirectory(prefix="caur-consumer-") as temp:
         scratch = Path(temp) / "repo"
         copy_regular_tree(directory, scratch)
         progress("Starting a fresh Arch consumer container...")
         with arch(scratch) as container:
             fingerprint = config["signing"]["fingerprint"]
-            db = config["repository"]["database_name"]
+            db = database_name(config, TARGET)
             # Serving over loopback tests pacman's HTTP transport; deployed HTTPS is byte-verified separately.
             exec_arch(container, "python -m http.server 8765 --bind 127.0.0.1 >/tmp/caur-http.log 2>&1 &", user="root")
             script = f"""pacman-key --init
-pacman-key --populate archlinux
+pacman-key --populate {'archlinuxarm' if TARGET == 'aarch64' else 'archlinux'}
 cp /work/repository-signing-key.asc /tmp/repository-signing-key.asc
 gpg --show-keys --with-colons /tmp/repository-signing-key.asc | grep -F {shlex.quote(fingerprint)}
 pacman-key --add /tmp/repository-signing-key.asc
@@ -2063,7 +2239,7 @@ pacman -Syy --noconfirm
             exec_arch(container, script, user="root")
             # Query and install each currently enabled package, including archive signature enforcement.
             catalog = read_json(directory / "packages.json")
-            names = sorted({p["name"] for p in catalog})
+            names = sorted({p["name"] for p in catalog if p["architecture"] in (TARGET, "any")})
             if names:
                 progress(f"Installing {len(names)} enabled package(s) with required signatures...")
                 exec_arch(container, "pacman -S --noconfirm -- " + " ".join(shlex.quote(db + "/" + name) for name in names), user="root")
@@ -2100,12 +2276,14 @@ def verify_https(config):
         progress("Comparing the deployed manifest with the expected workflow commit...")
         if expected and value.get("commit") != expected:
             fail("HTTPS repository does not correspond to the deployed commit; rollback required")
+        if manifest_architectures(value) != architectures(config):
+            fail("deployed repository architectures differ from the reviewed configuration")
         print("Deployed HTTPS repository checksums and signatures verified.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("inspect", "archive-discover", "validate", "pr-validate", "updates", "open-prs", "update-status", "publish",
+    parser.add_argument("operation", choices=("inspect", "archive-discover", "validate", "pr-validate", "updates", "collect-updates", "open-prs", "update-status", "publish",
                                             "consumer", "current", "verify-https", "verify-directory", "published-versions"))
     parser.add_argument("path", nargs="?")
     parser.add_argument("--build", action="store_true")
@@ -2131,6 +2309,8 @@ def main():
         pr_validate(args.base)
     elif args.operation == "updates":
         updates()
+    elif args.operation == "collect-updates":
+        collect_updates()
     elif args.operation == "open-prs":
         open_prs()
     elif args.operation == "update-status":
