@@ -3,9 +3,15 @@
 set -u
 
 DATABASE='caur-repo'
+ARCHITECTURES='x86_64 aarch64'
 PAGES_URL='https://caur-repo.merlos.org'
 FINGERPRINT='7B3B5A9276002717DCCD9FE4C49B656B59821BCF'
 KEY_URL="$PAGES_URL/repository-signing-key.asc"
+SYSTEM_ARCH="$(uname -m)"
+case " $ARCHITECTURES " in
+  *" $SYSTEM_ARCH "*) [[ "$SYSTEM_ARCH" != aarch64 ]] || DATABASE="$DATABASE-aarch64" ;;
+  *) printf 'Unsupported architecture: %s (supported: %s)\n' "$SYSTEM_ARCH" "$ARCHITECTURES" >&2; exit 1 ;;
+esac
 STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
 LOG_DIR="$STATE_HOME/caur"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -69,7 +75,7 @@ fi
 log 'CONFIRMATION ACCEPTED: full fingerprint matched'
 
 step 'Check system and required tools'
-[[ "$(uname -m)" == x86_64 ]] || fail 'only x86_64 is supported'
+[[ "$SYSTEM_ARCH" == x86_64 || "$SYSTEM_ARCH" == aarch64 ]] || fail 'unsupported Linux architecture'
 for tool in curl gpg sudo pacman-key pacman awk grep install mktemp; do command -v "$tool" >/dev/null 2>&1 || fail "required command not found: $tool"; done
 done_step
 

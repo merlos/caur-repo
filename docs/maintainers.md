@@ -141,6 +141,25 @@ deployment has no predecessor. CI rollback artifacts expire after 30 days.
 
 
 <!-- caur:archive-maintenance:start -->
+## Template 2.9.0 native ARM64 support
+
+This guidance supersedes older architecture statements elsewhere in this file.
+Repository schema 3 enables `x86_64` plus `additional_architectures: [aarch64]`.
+Packages build only for supported declared targets, using native Linux runners
+and target-specific dependencies. `arch=any` builds once and is shared.
+Existing x86_64 URLs remain unchanged; aarch64 consumers use the
+`DATABASE-aarch64` pacman section with the same root HTTPS Server and required
+signatures. Retention and missing-build detection distinguish architectures.
+Every enabled native consumer check must pass before the atomic deployment.
+ARM uses a pinned third-party Arch Linux ARM container, not an official Arch
+Linux image. This supports compatible Linux user space, not macOS or board
+kernels; recipe CPU flags must remain portable to intended devices.
+Review the `arm64-builds-2.9.0` upgrade PR before merging. All workflows and setup
+templates change; customized managed files require reconciliation or reviewed
+force. An unsupported index architecture notice requires disclosed whole-index
+replacement. Updating the CLI alone does not update stored repository automation
+or publish ARM binaries.
+
 ## Template 2.1.0 maintenance requests
 
 This guidance supersedes older local-only add/remove and migration instructions.
