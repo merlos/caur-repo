@@ -5,7 +5,7 @@
 Edit this template, not the generated README section. -->
 ## Consumer setup
 
-Only x86_64 is supported. Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
+Supported Linux architectures: x86_64, aarch64. ARM64 requires Arch Linux ARM; macOS is not supported. Choose only the section matching `uname -m`. Obtain the expected full fingerprint through a separate maintainer-controlled channel. The download URL alone does not prove authenticity.
 
 Expected fingerprint: `7B3B5A9276002717DCCD9FE4C49B656B59821BCF`
 
@@ -32,8 +32,18 @@ rm /tmp/repository-signing-key.asc
 
 Add to `/etc/pacman.conf`:
 
+x86_64:
+
 ```ini
 [caur-repo]
+SigLevel = Required DatabaseRequired
+Server = https://caur-repo.merlos.org
+```
+
+aarch64:
+
+```ini
+[caur-repo-aarch64]
 SigLevel = Required DatabaseRequired
 Server = https://caur-repo.merlos.org
 ```
