@@ -1,4 +1,4 @@
-schema_version: 2
+schema_version: 3
 github:
   owner: merlos
   repository: caur-repo
@@ -7,6 +7,8 @@ github:
 repository:
   database_name: caur-repo
   architecture: x86_64
+  additional_architectures:
+    - aarch64
 updates:
   schedule: 17 4 * * *
 retention:

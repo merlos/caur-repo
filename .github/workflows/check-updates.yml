@@ -19,7 +19,17 @@ concurrency:
 jobs:
   prepare:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: x86_64
+            runner: ubuntu-24.04
+          - architecture: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      CAUR_TARGET_ARCH: ${{ matrix.architecture }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -33,12 +43,32 @@ jobs:
         run: python3 .caur/automation.py updates
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
+          name: caur-updates-${{ matrix.architecture }}
+          path: .caur-work/updates/
+          include-hidden-files: true
+          if-no-files-found: error
+  collect:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: caur-updates-*
+          path: .caur-work/update-input/
+      - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
+      - name: Validate and combine disjoint native preparation artifacts
+        run: python3 .caur/automation.py collect-updates
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
           name: caur-updates
           path: .caur-work/updates/
           include-hidden-files: true
           if-no-files-found: error
   pull-requests:
-    needs: prepare
+    needs: collect
     if: github.ref == 'refs/heads/main'
     environment: update-automation
     runs-on: ubuntu-24.04
