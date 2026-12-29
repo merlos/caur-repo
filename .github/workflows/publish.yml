@@ -14,7 +14,17 @@ concurrency:
 jobs:
   build:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: x86_64
+            runner: ubuntu-24.04
+          - architecture: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      CAUR_TARGET_ARCH: ${{ matrix.architecture }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -26,7 +36,7 @@ jobs:
         run: python3 .caur/automation.py validate --build --missing-published
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: caur-publication-build
+          name: caur-publication-build-${{ matrix.architecture }}
           path: .caur-work/build/
           if-no-files-found: error
   assemble:
@@ -42,7 +52,8 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: caur-publication-build
+          pattern: caur-publication-build-*
+          merge-multiple: true
           path: .caur-work/build/
       - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
       - run: sudo apt-get update && sudo apt-get install --yes libarchive-tools
@@ -57,9 +68,6 @@ jobs:
           CAUR_SIGNING_KEY: ${{ secrets.CAUR_SIGNING_KEY }}
           CAUR_SIGNING_PASSPHRASE: ${{ secrets.CAUR_SIGNING_PASSPHRASE }}
         run: python3 .caur/automation.py publish
-      - name: Fresh Arch consumer verification without credentials
-        if: steps.current.outputs.current == 'true'
-        run: python3 .caur/automation.py consumer .caur-work/public
       - name: Retain rollback predecessor
         if: steps.current.outputs.current == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -80,7 +88,7 @@ jobs:
         with:
           path: .caur-work/public/
   deploy:
-    needs: assemble
+    needs: [assemble, consumer]
     if: needs.assemble.outputs.current == 'true'
     runs-on: ubuntu-24.04
     environment:
@@ -127,3 +135,30 @@ jobs:
         run: |
           echo "::error::HTTPS verification failed. Rollback was attempted; inspect deployment logs. First deployments have no predecessor."
           exit 1
+  consumer:
+    needs: assemble
+    if: needs.assemble.outputs.current == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: x86_64
+            runner: ubuntu-24.04
+          - architecture: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      CAUR_TARGET_ARCH: ${{ matrix.architecture }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: caur-published
+          path: .caur-work/public/
+      - run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.2
+      - run: sudo apt-get update && sudo apt-get install --yes libarchive-tools
+      - name: Fresh native Arch consumer verification without credentials
+        run: python3 .caur/automation.py consumer .caur-work/public
