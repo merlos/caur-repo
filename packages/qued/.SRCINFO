@@ -1,0 +1,17 @@
+pkgbase = qued
+	pkgdesc = Terminal Markdown and text editor with reviewable assistant edits
+	pkgver = 0.5.0
+	pkgrel = 1
+	url = https://github.com/merlos/qued
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = rust
+	makedepends = cargo
+	depends = glibc
+	source_x86_64 = https://github.com/merlos/qued/releases/download/v0.5.0/qued-v0.5.0-x86_64-unknown-linux-musl.tar.gz
+	sha256sums_x86_64 = 4970bf28e873082888c8216b675dc29bc1868196fceca5783b90635782b6d6e9
+	source_aarch64 = https://github.com/merlos/qued/releases/download/v0.5.0/qued-v0.5.0-aarch64-unknown-linux-musl.tar.gz
+	sha256sums_aarch64 = 05e6ca6f9410be2535ad7b2dcf3b0f5736bf170656bb7c2fc71a7eadfca48f69
+
+pkgname = qued

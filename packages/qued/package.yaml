@@ -1,0 +1,22 @@
+schema_version: 3
+name: qued
+source:
+  repository: merlos/qued
+  imported_revision: b77c37413d40076afcbc274f3d6fa753b88b6958
+  pkgbuild_path: PKGBUILD
+  release_archive:
+    tag: v0.5.0
+    asset: qued-0.5.0-arch.src.tar.gz
+    sha256: 03b771be1b628a333e7c5cca557b8011d4128e69c2258861f3eb8625426858f6
+    asset_patterns:
+    - qued-*-arch.src.tar.gz
+    - qued-*-arch-source.tar.gz
+    - qued-*-arch.tar.gz
+    - qued-*-arch-*.tar.gz
+    - qued-arch-*.tar.gz
+    - '*-arch*.tar.gz'
+updates:
+  source: github-releases
+  version_pattern: ^v?(?P<version>.+)$
+  include_prereleases: false
+enabled: true
